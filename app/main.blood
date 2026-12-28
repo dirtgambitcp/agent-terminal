@@ -45,6 +45,7 @@ priv extern service LookWindowSys {
     fn clear_windows(on: u64, glass: u64) -> u64 = "agent_terminal_clear_windows"
     fn tty_of_fd(fd: i32) -> u64 = "agent_terminal_tty_of_fd"
     fn tty_of_pid(pid: u64) -> u64 = "agent_terminal_tty_of_pid"
+    fn bounce() -> u64 = "agent_terminal_bounce"
 }
 
 priv struct DmApp {
@@ -1964,6 +1965,13 @@ priv struct BtApp {
     /// The sessions. `agent_rows` is what the sidebar shows: these and their helpers.
     priv agents: Vec<AgEntry> = [],
     priv agent_rows: Vec<AgEntry> = [],
+    /// A first list has come in, so what changes from now on is news.
+    priv agents_ready: bool = false,
+    priv agents_since_ms: i64 = 0,
+    priv agents_error: str = "",
+    /// The sessions the user was alerted to and has not turned to yet.
+    priv agent_waits: Vec<str> = [],
+    priv agent_badge: u64 = 0,
     /// An agent question is on its way, so the loop looks often.
     priv agents_asking: bool = false,
     priv agents_asked_ns: u64 = 0u64,
@@ -3020,6 +3028,13 @@ priv fn apply_workspace_osc_ext(
     ext: vt.OscExtEvent,
     mut sync_cursor: bool,
 ) -> bool {
+    if ext is .ProgramStatus { status, .. } {
+        if ag_take_report(mut model.panes[pi].report, status) {
+            model.panes[pi].report_news = true
+            model.dirty = true
+        }
+        return true
+    }
     match apply_pane_osc_state(mut model.panes[pi].progress, mut model.panes[pi].pointer_cursor, ext) {
         .Unhandled => false,
         .Unchanged => true,
@@ -4308,7 +4323,7 @@ priv fn agent_open(
         }
     }
     if tab_key.is_empty() {
-        bt_set_toast(mut app, win_id, "This agent runs in another terminal", now_ns)
+        bt_set_toast(mut app, win_id, if entry.state == .Closed { "This session is closed" } else { "This agent runs in another terminal" }, now_ns)
         return
     }
     let command: str = if entry.log.is_empty() {
@@ -4787,6 +4802,11 @@ priv fn bt_handle_msg(
         .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .ToggleAgents => bt_exec_action(mut app, win_id, BtAction.ToggleAgents, mux, now_ns),
+        .ToggleAgentAlerts => {
+            app.cfg.agent_alerts = !app.cfg.agent_alerts
+            bt_persist_field(mut app, win_id, "agent_alerts", if app.cfg.agent_alerts { "true" } else { "false" }, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .AgentOpen(token) => agent_open(mut app, win_id, token, mux, now_ns),
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -6480,13 +6500,15 @@ priv fn bt_run_headless_demo(
     if ok { 0u8 } else { 1u8 }
 }
 
-/// Puts a fresh list into every window: with times, and with the pane each agent runs in.
-priv fn agents_take(mut app: BtApp, answer: Result<str, str>) needs { LookWindowSys, std.sys.Fs, std.sys.Clock } {
-    let error: str = ""
+/// Takes a fresh list: with times, and with the pane each agent runs in.
+priv fn agents_take(mut app: BtApp, answer: Result<str, str>, now_ns: u64) needs { LookWindowSys, ui.desktop.Host, std.Log, std.sys.Fs, std.sys.Clock } {
+    let before = app.agent_rows.clone()
+    let first = !app.agents_ready
+    app.agents_error = ""
     match answer {
-        .Err(why) => error = why.clone(),
+        .Err(why) => app.agents_error = why.clone(),
         .Ok(text) => match ag_parse(text, app.home) {
-            .None => error = "Claude Code's answer could not be read",
+            .None => app.agents_error = "Claude Code's answer could not be read",
             .Some(list) => {
                 for i in 0..app.wins.len() {
                     for p in 0..app.wins[i].model.panes.len() {
@@ -6507,16 +6529,149 @@ priv fn agents_take(mut app: BtApp, answer: Result<str, str>) needs { LookWindow
                     }
                 }
                 let now_ms = std.sys.Clock.wall().ns / 1_000_000
-                app.agents = ag_merge(app.agents, move list, now_ms)
+                if first { app.agents_since_ms = now_ms }
+                app.agents = ag_merge(app.agents, move list, now_ms, app.agents_since_ms)
                 app.agent_rows = ag_rows(app.home, app.agents, app.agent_rows, now_ms)
+                app.agents_ready = true
+                // A session that was killed could not take back its last word.
+                for old in before {
+                    if old.place is .Some(there) && ag_find(app.agent_rows, old.key) is .Some(i) && app.agent_rows[i].state == .Closed {
+                        agent_drop_report(mut app, there)
+                    }
+                }
             }
         },
     }
+    agents_settle(mut app, before, first, now_ns)
+}
+
+/// The pane a session shows in: its own, or the one that a click attached it to.
+priv fn agent_place(app: BtApp, row: AgEntry) -> Option<AgPlace> {
+    let place = row.place
+    if place is .None && !row.attach_id.is_empty() {
+        for (id, there) in app.agent_panes { if id == row.attach_id { place = .Some(there) } }
+    }
+    place
+}
+
+priv fn agent_report(app: BtApp, there: AgPlace) -> Option<AgReport> {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), there.win_id) else { return .None }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), there.pane) else { return .None }
+    if !app.wins[wi].model.panes[pi].running { return .None }
+    app.wins[wi].model.panes[pi].report.clone()
+}
+
+priv fn agent_drop_report(mut app: BtApp, there: AgPlace) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), there.win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), there.pane) else { return }
+    if app.wins[wi].model.panes[pi].report is .Some(_) {
+        app.wins[wi].model.panes[pi].report = .None
+        app.wins[wi].model.dirty = true
+    }
+}
+
+/// Whether the user has this pane in front of them.
+priv fn agent_in_view(app: BtApp, there: AgPlace) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), there.win_id) else { return false }
+    app.wins[wi].model.is_focused && ly_active_pane(app.wins[wi].model.ws) == .Some(there.pane)
+}
+
+/// Lets the programs' own reports have the last word, alerts the user, and fills the sidebars.
+priv fn agents_settle(mut app: BtApp, before: Vec<AgEntry>, first: bool, now_ns: u64) needs { LookWindowSys, ui.desktop.Host, std.Log, std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    for i in 0..app.agent_rows.len() {
+        // Without a process, what is in its pane is not this session's word any more.
+        if !app.agent_rows[i].log.is_empty() || app.agent_rows[i].pid == 0 { continue }
+        if agent_place(app, app.agent_rows[i]) is .Some(there) {
+            if agent_report(app, there) is .Some(report) { ag_put_report(mut app.agent_rows[i], report, before, now_ms) }
+        }
+    }
+    let news: Vec<AgEntry> = []
+    for row in app.agent_rows {
+        if app.cfg.agent_alerts && ag_is_new_wait(row, before, first) { news.push(row.clone()) }
+    }
+    for row in news { agent_alert(mut app, row, now_ns) }
+    agents_forget_waits(mut app)
     for i in 0..app.wins.len() {
-        let next = AgPanel { shown: app.wins[i].model.agents.shown, loaded: true, error: error.clone(), entries: app.agent_rows.clone() }
+        let next = AgPanel { shown: app.wins[i].model.agents.shown, loaded: true, error: app.agents_error.clone(), entries: app.agent_rows.clone() }
         if app.wins[i].model.agents != next {
             app.wins[i].model.agents = move next
             app.wins[i].model.dirty = true
+        }
+    }
+}
+
+/// Tells the user that a session waits, unless they are looking at it: in the window they are in, or
+/// else with a notification and a jump of the Dock icon.
+priv fn agent_alert(mut app: BtApp, row: AgEntry, now_ns: u64) needs { LookWindowSys, ui.desktop.Host, std.Log } {
+    if agent_place(app, row) is .Some(there) && agent_in_view(app, there) { return }
+    if !app.agent_waits.contains(row.key) { app.agent_waits.push(row.key.clone()) }
+    let what: str = if row.detail.is_empty() { "Waiting for your answer" } else { row.detail.clone() }
+    for i in 0..app.wins.len() {
+        if app.wins[i].model.is_focused {
+            let id = app.wins[i].model.win_id
+            bt_set_toast(mut app, id, "${ch_truncate_utf8(row.name, 40)} needs you: ${ch_truncate_utf8(what, 80)}", now_ns)
+            return
+        }
+    }
+    let _ = LookWindowSys.bounce()
+    try {
+        ui.desktop.notify(ui.desktop.Notification { title: "${row.name} needs you", body: what, identifier: .Some(ag_note_id(row.key)) })?
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => {}
+        ui.desktop.Error.Failed { message } => std.Log.log(.Warn, "bterm", "failed to post an agent's notification", [.Str("error", message)]),
+    }
+}
+
+/// Takes back the alerts that are dealt with, and keeps the number on the Dock icon right.
+priv fn agents_forget_waits(mut app: BtApp) needs { ui.desktop.Host } {
+    let kept: Vec<str> = []
+    for key in app.agent_waits {
+        let waits = false
+        if app.cfg.agent_alerts && ag_find(app.agent_rows, key) is .Some(i) && app.agent_rows[i].state == .NeedsYou {
+            waits = if agent_place(app, app.agent_rows[i]) is .Some(there) { !agent_in_view(app, there) } else { true }
+        }
+        if waits { kept.push(key.clone()) } else { let _ = try { ui.desktop.dismiss_notification(ag_note_id(key))? } }
+    }
+    app.agent_waits = move kept
+    let count = app.agent_waits.len()
+    if count != app.agent_badge {
+        app.agent_badge = count
+        let label: Option<str> = if count == 0 { .None } else { .Some("${count}") }
+        let _ = try { ui.desktop.set_dock_badge(label)? }
+    }
+}
+
+/// Acts at once on what the programs in the panes have said, and on a click on a notification.
+priv fn agents_hear(
+    mut app: BtApp,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { LookWindowSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let news = false
+    for i in 0..app.wins.len() {
+        for p in 0..app.wins[i].model.panes.len() {
+            if app.wins[i].model.panes[p].report_news {
+                app.wins[i].model.panes[p].report_news = false
+                news = true
+            }
+        }
+    }
+    if news && app.agents_ready {
+        let before = app.agent_rows.clone()
+        agents_settle(mut app, before, false, now_ns)
+    } else if app.agent_waits.len() > 0 {
+        agents_forget_waits(mut app)
+    }
+    let clicked = try { ui.desktop.poll_notification_click()? } catch { _ => .None }
+    if clicked is .Some(id) && ag_note_token(id) is .Some(token) {
+        for i in 0..app.wins.len() {
+            if !app.wins[i].model.is_quick {
+                let win_id = app.wins[i].model.win_id
+                app.wins[i].sh.set_visible(true)
+                agent_open(mut app, win_id, token, mux, now_ns)
+                break
+            }
         }
     }
 }
@@ -6526,29 +6681,29 @@ priv fn agents_step(
     mut app: BtApp,
     move fetch: Option<AgFetch>,
     now_ns: u64,
-) -> Option<AgFetch> needs { LookWindowSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<AgFetch> needs { LookWindowSys, ui.desktop.Host, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let next: Option<AgFetch> = match move fetch {
         .Some(on_its_way) => match ag_fetch_step(move on_its_way) {
             .Waiting(still) => .Some(move still),
             .Answer(text) => {
-                agents_take(mut app, .Ok(text))
+                agents_take(mut app, .Ok(text), now_ns)
                 .None
             }
             .Failed(why) => {
-                agents_take(mut app, .Err(why))
+                agents_take(mut app, .Err(why), now_ns)
                 .None
             }
         },
         .None => {
             let due = app.agents_asked_ns == 0 || dm_elapsed_ns(app.agents_asked_ns, now_ns) >= AG_REFRESH_NS
-            if !due || !app.cfg.agents_sidebar || app.is_headless {
+            if !due || !(app.cfg.agents_sidebar || app.cfg.agent_alerts) || app.is_headless {
                 .None
             } else {
                 app.agents_asked_ns = now_ns
                 match ag_fetch_start(ag_claude_path(app.home), app.home) {
                     .Ok(started) => .Some(move started),
                     .Err(why) => {
-                        agents_take(mut app, .Err(why))
+                        agents_take(mut app, .Err(why), now_ns)
                         .None
                     }
                 }
@@ -6660,6 +6815,7 @@ priv fn bt_run_app_inner(
         }
         agents_sync_shown(mut app, mux, post_ns)
         agents = agents_step(mut app, move agents, post_ns)
+        agents_hear(mut app, mux, post_ns)
         // Before the poll below, which would read the old file back over what a slider has just set.
         if app.look_saves.len() > 0 && dm_elapsed_ns(app.look_save_ns, post_ns) >= LOOK_SAVE_REST_NS {
             look_flush_saves(mut app, post_ns)

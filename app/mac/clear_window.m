@@ -50,3 +50,10 @@ uint64_t agent_terminal_tty_of_pid(uint64_t pid) {
     dev_t dev = info.kp_eproc.e_tdev;
     return dev == NODEV ? 0 : (uint64_t)(uint32_t)dev;
 }
+
+// Lets the Dock icon jump once, unless the app is in front. Main thread only.
+uint64_t agent_terminal_bounce(void) {
+    if (![NSThread isMainThread] || !NSApp || NSApp.active) return 0;
+    [NSApp requestUserAttention:NSInformationalRequest];
+    return 1;
+}

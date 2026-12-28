@@ -27,26 +27,26 @@ test "the answer of claude agents is read, and an entry it cannot read is left o
 
 test "agents keep their order and their time, and old ended ones stay out" {
     let .Some(first) = ag_parse(agt_answer(), "/Users/me") else { assert false; return }
-    let a = ag_merge([], move first, 1_000_000)
+    let a = ag_merge([], move first, 1_000_000, 1_000_000)
     assert a.len() == 4
     assert a[0].key == "s-busy" && a[1].key == "s-ask" && a[2].key == "s-back" && a[3].key == "s-idle"
     assert a[0].since_ms == 0 && a[0].age == ""
 
     let text = std.text.replace(agt_answer(), "\"status\":\"busy\"", "\"status\":\"idle\"")
     let .Some(second) = ag_parse(text, "/Users/me") else { assert false; return }
-    let b = ag_merge(a, move second, 2_000_000)
+    let b = ag_merge(a, move second, 2_000_000, 1_000_000)
     assert b[0].state == .Ready && b[0].since_ms == 2_000_000 && b[0].age == "now"
     let .Some(third) = ag_parse(text, "/Users/me") else { assert false; return }
-    let c = ag_merge(b, move third, 2_000_000 + 5 * 60_000)
+    let c = ag_merge(b, move third, 2_000_000 + 5 * 60_000, 1_000_000)
     assert c[0].age == "5 min"
 
     // One that ends while it is watched stays for a while.
     let done = std.text.replace(agt_answer(), "\"state\":\"blocked\"", "\"state\":\"done\"")
     let .Some(fourth) = ag_parse(done, "/Users/me") else { assert false; return }
-    let d = ag_merge(c, move fourth, 3_000_000)
+    let d = ag_merge(c, move fourth, 3_000_000, 1_000_000)
     assert d[2].key == "s-back" && d[2].state == .Done
     let .Some(fifth) = ag_parse(done, "/Users/me") else { assert false; return }
-    assert ag_find(ag_merge(d, move fifth, 3_000_000 + AG_KEEP_ENDED_MS + 1), "s-back") is .None
+    assert ag_find(ag_merge(d, move fifth, 3_000_000 + AG_KEEP_ENDED_MS + 1, 1_000_000), "s-back") is .None
 }
 
 test "ages are short" {
@@ -77,7 +77,7 @@ test "the sidebar takes its width from the panes, draws every group, and a click
     m.win_w = 900.0
     let full = bt_ws_bounds(m)
     let .Some(list) = ag_parse(agt_answer(), "/Users/me") else { assert false; return }
-    m.agents = AgPanel { shown: true, loaded: true, entries: ag_merge([], move list, 1_000_000) }
+    m.agents = AgPanel { shown: true, loaded: true, entries: ag_merge([], move list, 1_000_000, 1_000_000) }
     let less = bt_ws_bounds(m)
     assert less.x == AG_SIDEBAR_WIDTH_PT && less.w == full.w - AG_SIDEBAR_WIDTH_PT
 
@@ -371,5 +371,157 @@ test "a real mouse click on the sidebar reaches the agent under it, and one on a
         let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_DOWN, 0u32, 60i32 * 16i32, y), "", mux, 0u64)
         let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ui.engine.EV_UP, 0u32, 60i32 * 16i32, y), "", mux, 0u64)
         assert app.wins[0].model.toast == "This agent runs in another terminal"
+    }
+}
+
+test "a background session that ran between two looks shows as finished, and a closed one stays a while" {
+    let quick = r#"[{"id":"q","cwd":"/x","kind":"background","startedAt":1500000,"sessionId":"q","name":"quick","state":"done"}]"#
+    let .Some(first) = ag_parse(quick, "") else { assert false; return }
+    let a = ag_merge([], move first, 1_503_000, 1_000_000)
+    assert a.len() == 1 && a[0].state == .Done && ag_group(a[0].state) == .Finished
+    // Its time is up, and it does not come back as new.
+    let late = 1_503_000 + AG_KEEP_ENDED_MS + 1
+    let .Some(again) = ag_parse(quick, "") else { assert false; return }
+    let b = ag_merge(a, move again, late, 1_000_000)
+    assert b.len() == 0
+    let .Some(third) = ag_parse(quick, "") else { assert false; return }
+    assert ag_merge(b, move third, late + 3_000, 1_000_000).len() == 0
+    // One from before the app looked is old news.
+    let .Some(old) = ag_parse(quick, "") else { assert false; return }
+    assert ag_merge([], move old, 1_503_000, 1_500_001).len() == 0
+
+    let m = cht_model()
+    let live = AgEntry { key: "s", name: "s", project: "x", pid: 7, state: .NeedsYou, detail: "Asks", place: .Some(AgPlace { win_id: 1, pane: ly_alloc_pane(mut m.ws) }) }
+    let c = ag_merge([live.clone()], [], 5_000, 0)
+    assert c.len() == 1 && c[0].state == .Closed && c[0].place is .None && c[0].detail == "" && c[0].since_ms == 5_000
+    let d = ag_merge(c, [], 5_000 + 60_000, 0)
+    assert d.len() == 1 && d[0].since_ms == 5_000 && d[0].age == "1 min"
+    assert ag_merge(d, [], 5_001 + AG_KEEP_ENDED_MS, 0).len() == 0
+    let back = ag_merge(d, [live.clone()], 70_000, 0)
+    assert back.len() == 1 && back[0].state == .NeedsYou
+    // A session without a process that leaves the list was taken off it on purpose.
+    let stale = AgEntry { key: "b", name: "b", project: "x", state: .NeedsYou }
+    assert ag_merge([move stale], [], 5_000, 0).len() == 0
+    assert ag_group(.Ready) == .YourTurn && ag_state_label(.Closed) == "Closed"
+}
+
+test "long lines break between words, and a new line keeps its place" {
+    assert aw_wrap("one two three", 0).len() == 1
+    let a = aw_wrap("one two three", 7)
+    assert a.len() == 2 && a[0] == "one two" && a[1] == "three"
+    let b = aw_wrap("ab abcdefghij", 4)
+    assert b.len() == 4 && b[0] == "ab" && b[1] == "abcd" && b[2] == "efgh" && b[3] == "ij"
+    let c = aw_wrap("    indented words", 12)
+    assert c.len() == 2 && c[0] == "    indented" && c[1] == "words"
+    let d = aw_wrap("漢字漢字", 5)
+    assert d.len() == 2 && d[0] == "漢字" && d[1] == "漢字"
+    assert aw_wrap("", 5).len() == 1 && aw_wrap("exact", 5).len() == 1
+
+    let out = std.bytes.Bytes.new()
+    aw_lines(mut out, 24, "a word and another word here", "  $ ", AW_PLAIN, 8)
+    assert out.to_str()? == "  $ a word and another${AW_RESET}\r\n    word here${AW_RESET}\r\n"
+}
+
+priv fn agt_report(state: str, more: str) -> str { "\x1b]7501;state=${state}:app=claude-code${more}\x1b\\" }
+
+/// Lets a pane's program write `text`, as it comes from the pane's terminal.
+priv fn agt_says(mut app: BtApp, pi: u64, text: str, mux: view BtMux) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    app.wins[0].model.panes[pi].state.feed(std.bytes.of_str(text).view_of(), 0, mut actions)
+    let id = app.wins[0].model.panes[pi].id
+    bt_dispatch_pane_actions(mut app, 1u64, id, mut actions, mux, 0u64, false, false)
+}
+
+priv fn agt_kv(key: str, value: str) -> vt.KittyKv { vt.KittyKv { key: key.clone(), value: value.clone() } }
+
+test "a report from a program speaks for its session, and a broken one says nothing" {
+    let slot: Option<AgReport> = .None
+    assert ag_take_report(mut slot, .Report { state: .Waiting, fields: [agt_kv("kind", "question")] })
+    assert slot == .Some(AgReport { state: .NeedsYou, detail: "Has a question" })
+    assert ag_take_report(mut slot, .Report { state: .Waiting, fields: [agt_kv("msg", "UnVuIHRlc3RzPw==")] })
+    assert slot == .Some(AgReport { state: .NeedsYou, detail: "Run tests?" })
+    assert !ag_take_report(mut slot, .Report { state: .Waiting, fields: [agt_kv("msg", "UnVuIHRlc3RzPw==")] })
+    assert !ag_take_report(mut slot, .Report { state: .Done, fields: [agt_kv("id", "part")] }) && !ag_take_report(mut slot, .Query)
+    assert ag_take_report(mut slot, .Report { state: .Done, fields: [] }) && slot == .Some(AgReport { state: .Ready })
+    assert ag_take_report(mut slot, .Report { state: .Clear, fields: [] }) && slot is .None
+    assert ag_note_token(ag_note_id("s-1")) == .Some(ag_token("s-1")) && ag_note_token("other") is .None
+}
+
+test "a session that begins to wait alerts once, where the user is not looking, and the alert goes when they turn to it" {
+    provide {
+        ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Net.Live,
+        std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup, ui.desktop.Host.Memory,
+        LookWindowSys, std.Log.Null, std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let p1 = app.wins[0].model.panes[1].id
+        for i in 0..2 { app.wins[0].model.panes[i].running = true }
+        app.agents_ready = true
+        app.agent_rows = [
+            AgEntry { key: "near", name: "near", project: "x", pid: 5, state: .Working, place: .Some(AgPlace { win_id: 1, pane: p1 }) },
+            AgEntry { key: "far", name: "far", project: "x", pid: 6, state: .Working },
+        ]
+
+        // In another tab of the window in use: said in the window, not as a notification.
+        app.wins[0].model.is_focused = true
+        agt_says(mut app, 1, agt_report("blocked", ":kind=permission"), mux)
+        agents_hear(mut app, mux, 1u64)
+        assert app.agent_rows[0].state == .NeedsYou && app.agent_rows[0].detail == "Asks for permission"
+        assert app.wins[0].model.agents.entries[0].state == .NeedsYou
+        assert app.wins[0].model.toast == "near needs you: Asks for permission"
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() == .Some("1")
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 0
+        assert tab_waits(app.wins[0].model, app.wins[0].model.ws.tabs[0]) || app.wins[0].model.ws.tabs.len() > 1
+
+        // The same again is no news.
+        app.wins[0].model.toast = ""
+        agt_says(mut app, 1, agt_report("blocked", ":kind=permission"), mux)
+        agents_hear(mut app, mux, 2u64)
+        assert app.wins[0].model.toast == ""
+
+        // Turning to it takes the mark away.
+        agent_open(mut app, 1u64, ag_token("near"), mux, 0u64)
+        agents_hear(mut app, mux, 3u64)
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None && app.agent_waits.len() == 0
+        // In front of the user nothing alerts.
+        agt_says(mut app, 1, agt_report("working", ""), mux)
+        agents_hear(mut app, mux, 4u64)
+        agt_says(mut app, 1, agt_report("blocked", ""), mux)
+        agents_hear(mut app, mux, 5u64)
+        assert app.agent_rows[0].state == .NeedsYou && app.wins[0].model.toast == "" && app.agent_waits.len() == 0
+
+        // With the app behind others, it is a notification, and a click on it opens the session.
+        app.wins[0].model.is_focused = false
+        agt_says(mut app, 1, agt_report("working", ""), mux)
+        agents_hear(mut app, mux, 6u64)
+        agt_says(mut app, 1, agt_report("blocked", ":msg=UnVuIHRlc3RzPw=="), mux)
+        agents_hear(mut app, mux, 7u64)
+        let notes = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert notes.len() == 1 && notes[0].title == "near needs you" && notes[0].body == "Run tests?"
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() == .Some("1")
+        let p0 = app.wins[0].model.panes[0].id
+        let _ = ly_focus_pane(mut app.wins[0].model.ws, p0)
+        ui.desktop.MemoryDesktopCtrl.push_notification_click(ag_note_id("near"))
+        agents_hear(mut app, mux, 8u64)
+        assert ly_active_pane(app.wins[0].model.ws) == .Some(p1)
+
+        // One in another terminal is found by the list. With alerts off nothing is said.
+        let before = app.agent_rows.clone()
+        app.agent_rows[1].state = .NeedsYou
+        agents_settle(mut app, before.clone(), false, 9u64)
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 2 && ui.desktop.MemoryDesktopCtrl.current_badge() == .Some("2")
+        app.cfg.agent_alerts = false
+        agents_settle(mut app, before.clone(), false, 10u64)
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None && app.agent_waits.len() == 0
+        app.cfg.agent_alerts = true
+        agents_settle(mut app, before.clone(), true, 11u64)
+        assert app.agent_waits.len() == 0
+
+        // A program that is gone does not speak for its session.
+        agent_drop_report(mut app, AgPlace { win_id: 1, pane: p1 })
+        assert app.wins[0].model.panes[1].report is .None
     }
 }

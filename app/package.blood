@@ -28,7 +28,7 @@ Package {
     // `pkg/pty`, and `std.os.Libc`. `blood_ui_post_event` is bound via a `shareable` service in
     // `main.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
     ffi: Ffi {
-        symbols: ["blood_ui_post_event", "agent_terminal_clear_windows", "agent_terminal_tty_of_fd", "agent_terminal_tty_of_pid"]
+        symbols: ["blood_ui_post_event", "agent_terminal_clear_windows", "agent_terminal_tty_of_fd", "agent_terminal_tty_of_pid", "agent_terminal_bounce"]
         macos: Link {
             c_sources: ["mac/clear_window.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]

@@ -21,24 +21,65 @@ priv const AW_RESET: str = "\x1b[0m"
 priv struct AwState {
     /// Seconds east of UTC.
     zone: i64 = 0,
+    /// The terminal's width in cells, or 0 when it is not known.
+    cols: u64 = 0,
     task_seen: bool = false,
     /// The result that follows a report says nothing new.
     skip_result: bool = false,
 }
 
-/// Writes up to `max_lines` of `text`, each after `lead`. What a log holds is not trusted: control
-/// characters never reach the terminal.
-priv fn aw_lines(mut out: std.bytes.Bytes, text: str, lead: str, style: str, max_lines: u64) {
+/// Splits a line into pieces of at most `width` cells, between words where it can.
+priv fn aw_wrap(text: str, width: u64) -> Vec<str> {
+    if width == 0 { return [text.clone()] }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let used: u64 = 0
+    // Where the newest word begins, and the cells before it.
+    let word: u64 = 0
+    let before: u64 = 0
+    let inked = false
+    for (at, c) in std.text.char_indices(text) {
+        let cells = std.text.char_width(c)
+        if c == ' ' {
+            // A space may hang over the edge, where it does not show.
+            used += 1
+            if inked { word = at + 1; before = used }
+            continue
+        }
+        if used + cells > width && at > from {
+            let cut = if word > from { word } else { at }
+            out.push(text[from..cut].trim_end().clone())
+            used = if word > from { used - before } else { 0 }
+            from = cut
+        }
+        inked = true
+        used += cells
+    }
+    out.push(text[from..text.len()].trim_end().clone())
+    out
+}
+
+/// Room for text after `lead` cells. A very narrow terminal is left to break the lines itself.
+priv fn aw_room(cols: u64, lead: u64) -> u64 { if cols >= lead + 16 { cols - lead } else { 0 } }
+
+/// Writes up to `max_lines` of `text`, each after `lead`, wrapped to `cols`. What a log holds is not
+/// trusted: control characters never reach the terminal.
+priv fn aw_lines(mut out: std.bytes.Bytes, cols: u64, text: str, lead: str, style: str, max_lines: u64) {
     let shown: u64 = 0
     let left: u64 = 0
     for raw in text.trim().split("\n") {
         if shown >= max_lines { left += 1; continue }
         shown += 1
-        out.push_str(lead)
-        out.push_str(style)
-        out.push_str(dm_sanitize_line_bounded(std.text.replace(raw, "\t", "    "), AW_LINE_BYTES, false))
-        out.push_str(AW_RESET)
-        out.push_str("\r\n")
+        let line = dm_sanitize_line_bounded(std.text.replace(raw, "\t", "    "), AW_LINE_BYTES, false)
+        let first = true
+        for piece in aw_wrap(line, aw_room(cols, lead.len())) {
+            out.push_str(if first { lead.clone() } else { std.text.repeat(" ", lead.len()) })
+            out.push_str(style)
+            out.push_str(piece)
+            out.push_str(AW_RESET)
+            out.push_str("\r\n")
+            first = false
+        }
     }
     if left > 0 { out.push_str("${lead}${AW_DIM}… ${left} more ${if left == 1 { "line" } else { "lines" }}${AW_RESET}\r\n") }
 }
@@ -58,35 +99,40 @@ priv fn aw_clock(stamp: str, zone: i64) -> str {
     }
 }
 
-priv fn aw_title(mut out: std.bytes.Bytes, clock: str, words: str, style: str) {
-    out.push_str("\r\n${AW_DIM}${clock}${AW_RESET}${if clock.is_empty() { "" } else { "  " }}${style}")
-    out.push_str(dm_sanitize_line_bounded(words, 400, true))
-    out.push_str("${AW_RESET}\r\n")
+priv fn aw_title(mut out: std.bytes.Bytes, cols: u64, clock: str, words: str, style: str) {
+    let lead: u64 = if clock.is_empty() { 0 } else { clock.len() + 2 }
+    out.push_str("\r\n${AW_DIM}${clock}${AW_RESET}${if clock.is_empty() { "" } else { "  " }}")
+    let first = true
+    for piece in aw_wrap(dm_sanitize_line_bounded(words, 400, true), aw_room(cols, lead)) {
+        if !first { out.push_str(std.text.repeat(" ", lead)) }
+        out.push_str("${style}${piece}${AW_RESET}\r\n")
+        first = false
+    }
 }
 
 priv fn aw_tool(mut st: AwState, mut out: std.bytes.Bytes, clock: str, block: std.json.Cursor) fails { std.json.Bad } {
     let name = block.opt_str("name")? ?? "a tool"
-    let .Some(input) = block.opt_field("input")? else { aw_title(mut out, clock, name, AW_CYAN); return }
+    let .Some(input) = block.opt_field("input")? else { aw_title(mut out, st.cols, clock, name, AW_CYAN); return }
     match name {
         "SubagentHandback" => {
-            aw_title(mut out, clock, "Report", AW_BOLD)
-            aw_lines(mut out, input.opt_str("message")? ?? "", "", AW_PLAIN, 400)
+            aw_title(mut out, st.cols, clock, "Report", AW_BOLD)
+            aw_lines(mut out, st.cols, input.opt_str("message")? ?? "", "", AW_PLAIN, 400)
             st.skip_result = true
         }
         "Bash" => {
-            aw_title(mut out, clock, ag_tool_words(name, input), AW_CYAN)
-            aw_lines(mut out, input.opt_str("command")? ?? "", "  $ ", AW_PLAIN, 8)
+            aw_title(mut out, st.cols, clock, ag_tool_words(name, input), AW_CYAN)
+            aw_lines(mut out, st.cols, input.opt_str("command")? ?? "", "  $ ", AW_PLAIN, 8)
         }
         "Edit" => {
-            aw_title(mut out, clock, ag_tool_words(name, input), AW_CYAN)
-            aw_lines(mut out, input.opt_str("old_string")? ?? "", "  - ", AW_RED, 8)
-            aw_lines(mut out, input.opt_str("new_string")? ?? "", "  + ", AW_GREEN, 12)
+            aw_title(mut out, st.cols, clock, ag_tool_words(name, input), AW_CYAN)
+            aw_lines(mut out, st.cols, input.opt_str("old_string")? ?? "", "  - ", AW_RED, 8)
+            aw_lines(mut out, st.cols, input.opt_str("new_string")? ?? "", "  + ", AW_GREEN, 12)
         }
         "Write" => {
-            aw_title(mut out, clock, ag_tool_words(name, input), AW_CYAN)
-            aw_lines(mut out, input.opt_str("content")? ?? "", "  + ", AW_GREEN, 12)
+            aw_title(mut out, st.cols, clock, ag_tool_words(name, input), AW_CYAN)
+            aw_lines(mut out, st.cols, input.opt_str("content")? ?? "", "  + ", AW_GREEN, 12)
         }
-        _ => aw_title(mut out, clock, ag_tool_words(name, input), AW_CYAN),
+        _ => aw_title(mut out, st.cols, clock, ag_tool_words(name, input), AW_CYAN),
     }
 }
 
@@ -108,8 +154,8 @@ priv fn aw_content_text(content: std.json.Cursor) -> str fails { std.json.Bad } 
 
 priv fn aw_said(mut st: AwState, mut out: std.bytes.Bytes, clock: str, text: str) {
     if text.trim().is_empty() { return }
-    aw_title(mut out, clock, if st.task_seen { "Message to the agent" } else { "Task" }, AW_BOLD)
-    aw_lines(mut out, text, "  ", AW_DIM, if st.task_seen { 20 } else { 40 })
+    aw_title(mut out, st.cols, clock, if st.task_seen { "Message to the agent" } else { "Task" }, AW_BOLD)
+    aw_lines(mut out, st.cols, text, "  ", AW_DIM, if st.task_seen { 20 } else { 40 })
     st.task_seen = true
 }
 
@@ -124,8 +170,8 @@ priv fn aw_entry(mut st: AwState, mut out: std.bytes.Bytes, line: [u8]) fails { 
     if !(content.kind()? is .Array) {
         let text = aw_content_text(content)?
         if kind == "user" { aw_said(mut st, mut out, clock, text) } else {
-            aw_title(mut out, clock, "Says", AW_BOLD)
-            aw_lines(mut out, text, "", AW_PLAIN, 400)
+            aw_title(mut out, st.cols, clock, "Says", AW_BOLD)
+            aw_lines(mut out, st.cols, text, "", AW_PLAIN, 400)
         }
         return
     }
@@ -136,15 +182,15 @@ priv fn aw_entry(mut st: AwState, mut out: std.bytes.Bytes, line: [u8]) fails { 
                 if kind == "user" {
                     aw_said(mut st, mut out, clock, text)
                 } else if !text.trim().is_empty() {
-                    aw_title(mut out, clock, "Says", AW_BOLD)
-                    aw_lines(mut out, text, "", AW_PLAIN, 400)
+                    aw_title(mut out, st.cols, clock, "Says", AW_BOLD)
+                    aw_lines(mut out, st.cols, text, "", AW_PLAIN, 400)
                 }
             }
             "thinking" => {
                 let text = block.opt_str("thinking")? ?? ""
                 if !text.trim().is_empty() {
-                    aw_title(mut out, clock, "Thinks", AW_DIM)
-                    aw_lines(mut out, text, "  ", AW_DIM, 12)
+                    aw_title(mut out, st.cols, clock, "Thinks", AW_DIM)
+                    aw_lines(mut out, st.cols, text, "  ", AW_DIM, 12)
                 }
             }
             "tool_use" => aw_tool(mut st, mut out, clock, block)?,
@@ -153,7 +199,7 @@ priv fn aw_entry(mut st: AwState, mut out: std.bytes.Bytes, line: [u8]) fails { 
                 let bad = block.opt_bool("is_error")? ?? false
                 if block.opt_field("content")? is .Some(result) {
                     let text = aw_content_text(result)?
-                    if !text.trim().is_empty() { aw_lines(mut out, text, "    ", if bad { AW_RED } else { AW_DIM }, 8) }
+                    if !text.trim().is_empty() { aw_lines(mut out, st.cols, text, "    ", if bad { AW_RED } else { AW_DIM }, 8) }
                 }
             }
             _ => {}
@@ -183,17 +229,22 @@ priv fn aw_head(meta: AgMeta) -> str {
     "\x1b]2;${meta.name}\x07${AW_BOLD}${meta.name}${AW_RESET}\r\n${AW_DIM}${about}${AW_RESET}\r\n"
 }
 
+priv fn aw_cols() -> u64 needs { std.os.Libc } {
+    try { std.os.term_winsize(1)?.cols.to_u64() } catch { std.os.Errno { .. } => 0 }
+}
+
 /// Shows the log from its start and then whatever is added, until the tab is closed.
-priv fn aw_run(log: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn aw_run(log: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let .Some(meta) = ag_meta(log) else {
         let _ = dm_write_stdout("This agent's log is not there any more.\r\n")
         return 1
     }
     if !dm_write_stdout(aw_head(meta)) { return 1 }
-    let st = AwState { zone: try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0 } }
+    let st = AwState { cols: aw_cols(), zone: try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => 0 } }
     let at: u64 = 0
     let quiet: u64 = 0
     let told = false
+    let cols = st.cols
     let pending = std.bytes.Bytes.new()
     try {
         let fd = std.sys.Fs.open(log, .Read)?
@@ -211,6 +262,18 @@ priv fn aw_run(log: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock 
                 }
                 continue
             }
+            // Once a new width has settled, everything is written again to fit it.
+            let now_cols = aw_cols()
+            if now_cols != st.cols && now_cols == cols {
+                st = AwState { zone: st.zone, cols }
+                at = 0
+                quiet = 0
+                told = false
+                pending = std.bytes.Bytes.new()
+                std.sys.Stdio.write_out("\x1b[H\x1b[2J\x1b[3J${aw_head(meta)}")?
+                continue
+            }
+            cols = now_cols
             quiet += 1
             if !told && quiet % AW_QUIET_TICKS == 0 {
                 let marked = if ag_meta(log) is .Some(now) { now.finished } else { false }

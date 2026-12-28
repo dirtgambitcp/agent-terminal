@@ -134,6 +134,7 @@ priv enum BtMsg {
     StepUnfocusedOpacity(i32),
     ToggleGlass,
     ToggleAgents,
+    ToggleAgentAlerts,
     /// The agent this `ag_token` stands for.
     AgentOpen(u64),
     LookEdit(LookTarget),
@@ -190,6 +191,9 @@ priv struct BtPaneEntry {
     priv tty: u64 = 0,
     /// It only shows an agent's log, so closing it loses nothing and needs no question.
     priv is_viewer: bool = false,
+    /// What its program last said of itself.
+    priv report: Option<AgReport> = .None,
+    priv report_news: bool = false,
 }
 
 priv struct BtWinModel {
@@ -1141,6 +1145,16 @@ priv fn draw_tab_overflow_button(
     }
 }
 
+/// Whether a program in this tab waits for the user.
+priv fn tab_waits(m: BtWinModel, tab: LyTab) -> bool {
+    for id in ly_tab_panes(tab) {
+        if bt_find_pane_idx(m.panes.view_of(), id) is .Some(pi) {
+            if m.panes[pi].report is .Some(r) && r.state == .NeedsYou { return true }
+        }
+    }
+    false
+}
+
 priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui.View<BtMsg>) {
     let tab_count = m.ws.tabs.len()
     let ground = bar_ground(pal, 0.72)
@@ -1223,7 +1237,9 @@ priv fn bt_draw_tab_strip(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v:
                             align: .Center, justify: .Center,
                         }) { mut v =>
                             v.decorative()
-                            if m.ws.tabs[i].unread { ch_dot(mut v, "dot", 6.0, ch_accent(pal, 1.0)) }
+                            if tab_waits(m, m.ws.tabs[i]) {
+                                ch_dot(mut v, "waits", 7.0, ch_tone_ink(pal, .Warning))
+                            } else if m.ws.tabs[i].unread { ch_dot(mut v, "dot", 6.0, ch_accent(pal, 1.0)) }
                         }
                     }
                 }
@@ -2470,6 +2486,14 @@ priv fn bt_settings_typography(m: BtWinModel, pal: ChPalette, width: f32, mut v:
 }
 
 priv fn bt_settings_terminal(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.col("agents", ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, "Agents")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_toggle(mut v, "agents_list", pal, "Show agents at the left", m.cfg.agents_sidebar, .ToggleAgents)
+            ch_inset_divider(mut v, "before_alerts", pal)
+            ch_settings_toggle(mut v, "agent_alerts", pal, "Alert when an agent needs you", m.cfg.agent_alerts, .ToggleAgentAlerts)
+        }
+    }
     v.col("cursor", ui.Box.col(8.0)) { mut v =>
         ch_section_label(mut v, pal, "Cursor")
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
@@ -2890,7 +2914,8 @@ priv fn agent_ink(pal: ChPalette, state: AgState) -> ui.Color {
         .NeedsYou => ch_tone_ink(pal, .Warning),
         .Failed => ch_tone_ink(pal, .Error),
         .Working => ui.Color.from_rgb(if pal.is_dark { 0x3FCF8E } else { 0x1E9E63 }, 1.0),
-        .Ready | .Done | .Stopped => ch_quiet(pal),
+        .Ready => ch_accent(pal, 1.0),
+        .Done | .Stopped | .Closed => ch_quiet(pal),
     }
 }
 
@@ -2901,7 +2926,7 @@ priv fn draw_agent(m: BtWinModel, pal: ChPalette, index: u64, mut v: ui.View<BtM
         a.detail
     } else if a.state == .NeedsYou {
         "Waiting for your answer"
-    } else if a.state is (.Failed | .Stopped) {
+    } else if a.state is (.Failed | .Stopped | .Closed) {
         ag_state_label(a.state)
     } else if a.project == "~" {
         "Home folder"

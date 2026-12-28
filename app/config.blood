@@ -44,6 +44,8 @@ priv struct BtConfig {
     priv cursor_color: str = "",
     /// The list of agents at the left of the window.
     priv agents_sidebar: bool = true,
+    /// A notification and a mark on the Dock icon when an agent begins to wait for the user.
+    priv agent_alerts: bool = true,
     /// Path of a picture behind the text. Empty shows none.
     priv background_image: str = "",
     priv background_image_opacity: f32 = 0.35,
@@ -241,6 +243,10 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "agents_sidebar" => match val {
             .Bool(v) => cfg.agents_sidebar = v,
             _ => warnings.push("invalid value for agents_sidebar: expected true or false"),
+        },
+        "agent_alerts" => match val {
+            .Bool(v) => cfg.agent_alerts = v,
+            _ => warnings.push("invalid value for agent_alerts: expected true or false"),
         },
         "background_image" => match val {
             .Str(v) => cfg.background_image = v.trim().clone(),
@@ -905,6 +911,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         background,
         cursor_color,
         agents_sidebar,
+        agent_alerts,
         background_image,
         background_image_opacity,
         background_image_fit,
@@ -936,6 +943,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         background: d_background,
         cursor_color: d_cursor_color,
         agents_sidebar: d_agents_sidebar,
+        agent_alerts: d_agent_alerts,
         background_image: d_background_image,
         background_image_opacity: d_background_image_opacity,
         background_image_fit: d_background_image_fit,
@@ -996,6 +1004,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || agents_sidebar != d_agents_sidebar {
         cfg_push_kv_bool(mut out, "agents_sidebar", agents_sidebar)
+    }
+    if include_defaults || agent_alerts != d_agent_alerts {
+        cfg_push_kv_bool(mut out, "agent_alerts", agent_alerts)
     }
     if include_defaults || background_image != d_background_image {
         cfg_push_kv_str(mut out, "background_image", background_image)

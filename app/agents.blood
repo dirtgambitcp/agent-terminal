@@ -29,16 +29,19 @@ priv enum AgState {
     Done,
     Failed,
     Stopped,
+    /// The session was there and is gone.
+    Closed,
 }
 
 @derive(Copy, Eq, Show)
 priv enum AgGroup {
     NeedsYou,
     Working,
+    YourTurn,
     Finished,
 }
 
-priv const AG_GROUPS: [AgGroup; 3] = [.NeedsYou, .Working, .Finished]
+priv const AG_GROUPS: [AgGroup; 4] = [.NeedsYou, .Working, .YourTurn, .Finished]
 
 /// Which pane of which window an agent runs in.
 @derive(Copy, Eq, Show)
@@ -86,7 +89,8 @@ priv fn ag_group(state: AgState) -> AgGroup {
     match state {
         .NeedsYou => .NeedsYou,
         .Working => .Working,
-        .Ready | .Done | .Failed | .Stopped => .Finished,
+        .Ready => .YourTurn,
+        .Done | .Failed | .Stopped | .Closed => .Finished,
     }
 }
 
@@ -94,6 +98,7 @@ priv fn ag_group_label(group: AgGroup) -> str {
     match group {
         .NeedsYou => "Needs you",
         .Working => "Working",
+        .YourTurn => "Your turn",
         .Finished => "Finished",
     }
 }
@@ -106,6 +111,7 @@ priv fn ag_state_label(state: AgState) -> str {
         .Done => "Done",
         .Failed => "Failed",
         .Stopped => "Stopped",
+        .Closed => "Closed",
     }
 }
 
@@ -123,6 +129,88 @@ priv fn ag_state_of(state: str, status: str) -> AgState {
             _ => .Ready,
         },
     }
+}
+
+/// What a program says of itself with the program status protocol (OSC 7501), as Claude Code does.
+/// It comes at once, where the list is only asked for every few seconds.
+@derive(Eq, Show)
+priv struct AgReport {
+    state: AgState,
+    detail: str = "",
+}
+
+priv fn ag_field(fields: [vt.KittyKv], key: str) -> str {
+    for f in fields { if f.key == key { return f.value.clone() } }
+    ""
+}
+
+priv fn ag_decode(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let plain: str = try {
+        std.bytes.to_str(std.enc.base64_decode_vec_with(raw.view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+    dm_sanitize_line_bounded(plain, 200, true)
+}
+
+/// Takes one report into `slot` and tells whether that changed it. A report with an id is about a
+/// part of the program and does not speak for all of it.
+priv fn ag_take_report(mut slot: Option<AgReport>, status: vt.ProgramStatus) -> bool {
+    let next: Option<AgReport> = match status {
+        .Query => return false,
+        .Report { state, fields } => {
+            if !ag_field(fields, "id").is_empty() { return false }
+            let said = ag_decode(ag_field(fields, "msg"))
+            match state {
+                .Clear => .None,
+                .Idle | .Done => .Some(AgReport { state: .Ready }),
+                .Working => .Some(AgReport { state: .Working }),
+                .Failed => .Some(AgReport { state: .Failed, detail: said }),
+                .Waiting => .Some(AgReport {
+                    state: .NeedsYou,
+                    detail: if !said.is_empty() { said } else {
+                        match ag_field(fields, "kind") {
+                            "permission" => "Asks for permission",
+                            "question" => "Has a question",
+                            "auth" => "Asks you to sign in",
+                            _ => "",
+                        }
+                    },
+                }),
+            }
+        }
+    }
+    if slot == next { return false }
+    slot = next
+    true
+}
+
+/// Puts a program's own word in place of what the list said. `before` tells since when.
+priv fn ag_put_report(mut row: AgEntry, report: AgReport, before: [AgEntry], now_ms: i64) {
+    if row.state != report.state {
+        row.since_ms = now_ms
+        if ag_find(before, row.key) is .Some(i) && before[i].state == report.state { row.since_ms = before[i].since_ms }
+        row.state = report.state
+        row.age = ag_age(row.since_ms, now_ms)
+    }
+    row.detail = report.detail.clone()
+}
+
+/// Whether a session has just begun to wait for the user. In the first list nothing is news.
+priv fn ag_is_new_wait(row: AgEntry, before: [AgEntry], first: bool) -> bool {
+    if row.state != .NeedsYou || !row.log.is_empty() || first { return false }
+    if ag_find(before, row.key) is .Some(i) { before[i].state != .NeedsYou } else { true }
+}
+
+priv const AG_NOTE_PREFIX: str = "agent-"
+
+/// The name of a session's notification, which comes back when the user clicks it.
+priv fn ag_note_id(key: str) -> str { "${AG_NOTE_PREFIX}${ag_token(key)}" }
+
+priv fn ag_note_token(id: str) -> Option<u64> {
+    if !id.starts_with(AG_NOTE_PREFIX) { return .None }
+    dm_parse_u64(id[AG_NOTE_PREFIX.len()..id.len()])
 }
 
 priv fn ag_waiting_label(waiting_for: str) -> str {
@@ -230,12 +318,27 @@ priv fn ag_find(entries: [AgEntry], key: str) -> Option<u64> {
 }
 
 /// Carries over what the answer does not say: since when an agent is in its state. A background agent
-/// that had ended before it was first seen is old news and stays out.
-priv fn ag_merge(before: [AgEntry], move now: Vec<AgEntry>, now_ms: i64) -> Vec<AgEntry> {
+/// that had ended before it was first seen is old news and stays out, unless it began after `from_ms`,
+/// when the app first looked: then it ran between two looks. A session that is gone stays as closed for
+/// a while.
+priv fn ag_merge(before: [AgEntry], move now: Vec<AgEntry>, now_ms: i64, from_ms: i64) -> Vec<AgEntry> {
+    for old in before {
+        // What `claude rm` took off the list has no process either, and is not to come back.
+        if ag_find(now, old.key) is .Some(_) || (old.pid == 0 && old.state != .Closed) { continue }
+        let gone = old.clone()
+        gone.pid = 0
+        gone.place = .None
+        gone.detail = ""
+        if gone.state != .Closed {
+            gone.state = .Closed
+            gone.since_ms = now_ms
+        }
+        now.push(move gone)
+    }
     let out: Vec<AgEntry> = []
     for entry in move now {
         let known = ag_find(before, entry.key)
-        let ended = entry.pid == 0 && (entry.state is (.Done | .Failed | .Stopped))
+        let ended = entry.pid == 0 && (entry.state is (.Done | .Failed | .Stopped | .Closed))
         if known is .Some(i) {
             if before[i].state == entry.state {
                 if entry.since_ms == 0 { entry.since_ms = before[i].since_ms }
@@ -243,7 +346,9 @@ priv fn ag_merge(before: [AgEntry], move now: Vec<AgEntry>, now_ms: i64) -> Vec<
                 entry.since_ms = now_ms
             }
         } else if ended {
-            continue
+            // `started_ms` also keeps out one that has been shown for its time already.
+            if entry.started_ms < from_ms || now_ms - entry.started_ms > AG_KEEP_ENDED_MS { continue }
+            entry.since_ms = now_ms
         }
         if ended && now_ms - entry.since_ms > AG_KEEP_ENDED_MS { continue }
         entry.age = ag_age(entry.since_ms, now_ms)
@@ -518,7 +623,7 @@ priv fn ag_sub_one(log: str, has_result: bool, session: AgEntry, before: [AgEntr
     if quiet > AG_SUB_DROP_MS { return .None }
     let .Some(meta) = ag_meta(log) else { return .None }
     let finished = meta.finished || has_result
-    let ended = finished || (session.state is (.Done | .Failed | .Stopped))
+    let ended = finished || (session.state is (.Done | .Failed | .Stopped | .Closed))
     // One left over from before the session was last started is not at work any more.
     if if ended { quiet > AG_KEEP_ENDED_MS } else { touched < session.started_ms } { return .None }
     let detail: str = ""
