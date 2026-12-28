@@ -46,7 +46,7 @@ Package {
         Batch { name: "keymap", include: ["keymap.blood"] }
         Batch { name: "cli_cmds", include: ["cli_cmds.blood"] }
         Batch { name: "transport", include: ["transport.blood"] }
-        Batch { name: "agents", include: ["agents.blood"] }
+        Batch { name: "agents", include: ["agents.blood", "agent_watch.blood"] }
         Batch { name: "chrome", include: ["chrome.blood"] }
         Batch { name: "inspector", include: ["inspector.blood"] }
         Batch { name: "worker", include: ["worker.blood"] }

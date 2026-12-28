@@ -10,6 +10,15 @@ priv const AG_MAX_ANSWER_BYTES: u64 = 4_194_304
 priv const AG_MAX_AGENTS: u64 = 200
 /// A finished background agent leaves the list after this long.
 priv const AG_KEEP_ENDED_MS: i64 = 3_600_000
+/// A helper that says nothing for this long is shown as quiet, and later not at all: its session may
+/// have died without marking it finished.
+priv const AG_SUB_QUIET_MS: i64 = 300_000
+priv const AG_SUB_DROP_MS: i64 = 7_200_000
+/// How many helpers one session shows. The rest are only counted.
+priv const AG_SUB_MAX_WORKING: u64 = 12
+priv const AG_SUB_MAX_ENDED: u64 = 4
+/// What it does now is in the last part of its log.
+priv const AG_TAIL_BYTES: u64 = 262_144
 
 /// In the order the sidebar lists them.
 @derive(Copy, Eq, Show)
@@ -57,6 +66,11 @@ priv struct AgEntry {
     /// `since_ms` as the sidebar shows it.
     age: str = "",
     place: Option<AgPlace> = .None,
+    /// Set for a helper a session started: the log it writes. It follows its session in the list.
+    log: str = "",
+    log_len: u64 = 0,
+    /// On the last helper shown of a session: how many more there are.
+    more: u64 = 0,
 }
 
 @derive(Eq, Show)
@@ -192,6 +206,22 @@ priv fn ag_age(since_ms: i64, now_ms: i64) -> str {
     "${hours / 24} d"
 }
 
+/// A number that stands for an agent in clicks and rows. Its place in the list will not do: the list may
+/// change between the press and the release.
+@overflow(wrap)
+priv fn ag_token(key: str) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..key.len() { h = (h ^ key.byte(i).to_u64()) * 1_099_511_628_211 }
+    h
+}
+
+priv fn ag_find_token(entries: [AgEntry], token: u64) -> Option<u64> {
+    for i in 0..entries.len() {
+        if ag_token(entries[i].key) == token { return .Some(i) }
+    }
+    .None
+}
+
 priv fn ag_find(entries: [AgEntry], key: str) -> Option<u64> {
     for i in 0..entries.len() {
         if entries[i].key == key { return .Some(i) }
@@ -226,7 +256,7 @@ priv fn ag_merge(before: [AgEntry], move now: Vec<AgEntry>, now_ms: i64) -> Vec<
 
 priv fn ag_count(entries: [AgEntry], group: AgGroup) -> u64 {
     let n: u64 = 0
-    for e in entries { if ag_group(e.state) == group { n += 1 } }
+    for e in entries { if e.log.is_empty() && ag_group(e.state) == group { n += 1 } }
     n
 }
 
@@ -304,4 +334,261 @@ priv fn ag_since(home: str, pid: u64) -> i64 needs { std.sys.Fs } {
     } catch {
         _ => 0,
     }
+}
+
+/// `text` as one word of a shell command.
+priv fn ag_quote(text: str) -> str { "'${std.text.replace(text, "'", "'\\''")}'" }
+
+priv fn ag_file_words(verb: str, input: std.json.Cursor) -> str fails { std.json.Bad } {
+    let path = input.opt_str("file_path")? ?? input.opt_str("notebook_path")? ?? ""
+    "${verb} ${if path.is_empty() { "a file" } else { look_file_name(path) }}"
+}
+
+/// What a tool call does, in a few plain words.
+priv fn ag_tool_words(name: str, input: std.json.Cursor) -> str {
+    let words: str = try {
+        match name {
+            "Bash" => {
+                let said = input.opt_str("description")? ?? ""
+                if said.is_empty() { input.opt_str("command")? ?? "" } else { said }
+            }
+            "Read" => ag_file_words("Reading", input)?,
+            "Write" => ag_file_words("Writing", input)?,
+            "Edit" | "MultiEdit" | "NotebookEdit" => ag_file_words("Editing", input)?,
+            "Grep" | "Glob" => "Searching for ${input.opt_str("pattern")? ?? "files"}",
+            "WebSearch" => "Searching the web: ${input.opt_str("query")? ?? ""}",
+            "WebFetch" => "Reading ${input.opt_str("url")? ?? "a web page"}",
+            "Agent" | "Task" => "Starting an agent: ${input.opt_str("description")? ?? ""}",
+            "SubagentHandback" => "Reporting back",
+            _ => name.clone(),
+        }
+    } catch {
+        _ => name.clone(),
+    }
+    dm_sanitize_line_bounded(if words.is_empty() { name } else { words }, 160, true)
+}
+
+/// What one line of a log says the helper does, or empty when the line is about something else.
+priv fn ag_line_activity(line: [u8]) -> str {
+    try {
+        let c = std.json.Cursor.new(line)
+        if (c.opt_str("type")? ?? "") != "assistant" { return "" }
+        let .Some(message) = c.opt_field("message")? else { return "" }
+        let .Some(content) = message.opt_field("content")? else { return "" }
+        let said: str = ""
+        while content.next_elem()? is .Some(block) {
+            match block.opt_str("type")? ?? "" {
+                "tool_use" => {
+                    let name = block.opt_str("name")? ?? "a tool"
+                    if block.opt_field("input")? is .Some(input) { said = ag_tool_words(name, input) } else { said = name }
+                }
+                "text" => said = "Writing",
+                "thinking" => said = "Thinking",
+                _ => {}
+            }
+        }
+        said
+    } catch {
+        _ => "",
+    }
+}
+
+/// The newest thing the end of a log tells. A line still being written cannot be read and is passed over.
+priv fn ag_activity(tail: [u8]) -> str {
+    let end = tail.len()
+    while end > 0 {
+        let from = end
+        while from > 0 && tail[from - 1] != '\n' { from -= 1 }
+        if end > from {
+            let said = ag_line_activity(tail[from..end])
+            if !said.is_empty() { return said }
+        }
+        if from == 0 { break }
+        end = from - 1
+    }
+    ""
+}
+
+priv fn ag_read_tail(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let from = if size > AG_TAIL_BYTES { size - AG_TAIL_BYTES } else { 0 }
+        let _ = std.sys.Fs.read_at(fd, from, size - from, mut out)?
+    } catch {
+        std.sys.IoError { .. } => out.clear(),
+    }
+    out
+}
+
+priv fn ag_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Where a session keeps its helpers' logs. The project folder's name is Claude Code's own affair, so
+/// every one is tried.
+priv fn ag_sub_dir(home: str, session: str) -> str needs { std.sys.Fs } {
+    if !ag_is_plain_id(session) { return "" }
+    let projects = "${home}/.claude/projects"
+    for e in ag_list(projects) {
+        let dir = "${projects}/${e.name}/${session}/subagents"
+        if (e.kind is .Dir) && cio_path_exists(dir) { return dir }
+    }
+    ""
+}
+
+/// The helpers a workflow has the results of. It marks their end only in its own journal.
+priv fn ag_journal_ended(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into("${dir}/journal.jsonl", mut text)? } catch { std.sys.IoError { .. } => return out }
+    let all = text.view_of()
+    let from: u64 = 0
+    for i in 0..all.len() {
+        if all[i] != '\n' { continue }
+        let id: str = try {
+            let c = std.json.Cursor.new(all[from..i])
+            if (c.opt_str("type")? ?? "") == "result" { c.opt_str("agentId")? ?? "" } else { "" }
+        } catch {
+            _ => "",
+        }
+        if !id.is_empty() { out.push(id) }
+        from = i + 1
+    }
+    out
+}
+
+/// Whether the journal beside a log has this helper's result. Other helpers have no journal.
+priv fn ag_ended_in_journal(log: str) -> bool needs { std.sys.Fs } {
+    let file = look_file_name(log)
+    if !log.contains("/workflows/") || !file.starts_with("agent-") || !file.ends_with(".jsonl") { return false }
+    let dir = log[0..log.len() - file.len() - 1].clone()
+    ag_journal_ended(dir).contains(file["agent-".len()..file.len() - ".jsonl".len()].clone())
+}
+
+/// Adds the logs in `dir`, each with whether it is one of `ended`.
+priv fn ag_add_logs(dir: str, ended: Vec<str>, mut out: Vec<(str, bool)>) needs { std.sys.Fs } {
+    for e in ag_list(dir) {
+        if !e.name.starts_with("agent-") || !e.name.ends_with(".jsonl") { continue }
+        let id = e.name["agent-".len()..e.name.len() - ".jsonl".len()].clone()
+        out.push(("${dir}/${e.name}", ended.contains(id)))
+    }
+}
+
+/// The small file beside a log that names the helper.
+priv fn ag_meta_path(log: str) -> str { "${log[0..log.len() - ".jsonl".len()]}.meta.json" }
+
+@derive(Eq, Show)
+priv struct AgMeta {
+    name: str,
+    kind: str,
+    model: str,
+    finished: bool,
+}
+
+priv fn ag_meta(log: str) -> Option<AgMeta> needs { std.sys.Fs } {
+    if !log.ends_with(".jsonl") { return .None }
+    try {
+        let text = std.sys.Fs.read_text(ag_meta_path(log))?
+        let bytes = std.bytes.of_str(text)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let kind = dm_sanitize_line_bounded(c.opt_str("agentType")? ?? "", 80, true)
+        let name = dm_sanitize_line_bounded(c.opt_str("description")? ?? "", 160, true)
+        .Some(AgMeta {
+            name: if !name.is_empty() { name } else if !kind.is_empty() { kind.clone() } else { "Agent" },
+            kind,
+            model: dm_sanitize_line_bounded(c.opt_str("model")? ?? "", 80, true),
+            finished: c.opt_bool("finished")? ?? false,
+        })
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn ag_modified_ms(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns / 1_000_000 } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn ag_sub_one(log: str, has_result: bool, session: AgEntry, before: [AgEntry], now_ms: i64) -> Option<AgEntry> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(log)? } catch { std.sys.IoError { .. } => return .None }
+    let touched = st.modified.ns / 1_000_000
+    let quiet = now_ms - touched
+    if quiet > AG_SUB_DROP_MS { return .None }
+    let .Some(meta) = ag_meta(log) else { return .None }
+    let finished = meta.finished || has_result
+    let ended = finished || (session.state is (.Done | .Failed | .Stopped))
+    // One left over from before the session was last started is not at work any more.
+    if if ended { quiet > AG_KEEP_ENDED_MS } else { touched < session.started_ms } { return .None }
+    let detail: str = ""
+    if !ended {
+        if ag_find(before, log) is .Some(i) && before[i].log_len == st.len && !before[i].detail.is_empty() && quiet < AG_SUB_QUIET_MS {
+            detail = before[i].detail.clone()
+        } else if quiet >= AG_SUB_QUIET_MS {
+            detail = "Quiet for ${ag_age(touched, now_ms)}"
+        } else {
+            let tail = ag_read_tail(log)
+            detail = ag_activity(tail.view_of())
+            // A very long last line hides what came before it.
+            if detail.is_empty() {
+                detail = if ag_find(before, log) is .Some(i) && !before[i].detail.is_empty() && !before[i].detail.starts_with("Quiet") {
+                    before[i].detail.clone()
+                } else if st.len > AG_TAIL_BYTES { "Working" } else { "Starting" }
+            }
+        }
+    }
+    // The small file is written when the helper starts, and again when it ends.
+    let since = if ended { touched } else { ag_modified_ms(ag_meta_path(log)) }
+    .Some(AgEntry {
+        key: log.clone(),
+        name: meta.name,
+        project: meta.kind,
+        state: if finished { .Done } else if ended { .Stopped } else { .Working },
+        detail,
+        started_ms: since,
+        since_ms: since,
+        age: ag_age(since, now_ms),
+        log: log.clone(),
+        log_len: st.len,
+    })
+}
+
+/// The helpers of one session: those at work in the order they started, then those that ended last.
+priv fn ag_subs(home: str, session: AgEntry, before: [AgEntry], now_ms: i64) -> Vec<AgEntry> needs { std.sys.Fs } {
+    let dir = ag_sub_dir(home, session.key)
+    if dir.is_empty() { return [] }
+    let logs: Vec<(str, bool)> = []
+    ag_add_logs(dir, [], mut logs)
+    for e in ag_list("${dir}/workflows") {
+        let at = "${dir}/workflows/${e.name}"
+        // A workflow long over is not worth reading.
+        if (e.kind is .Dir) && now_ms - ag_modified_ms("${at}/journal.jsonl") <= AG_SUB_DROP_MS {
+            ag_add_logs(at, ag_journal_ended(at), mut logs)
+        }
+    }
+    let working: Vec<AgEntry> = []
+    let ended: Vec<AgEntry> = []
+    for (log, has_result) in logs {
+        let .Some(sub) = ag_sub_one(log, has_result, session, before, now_ms) else { continue }
+        if sub.state == .Working { working.push(move sub) } else { ended.push(move sub) }
+    }
+    working.sort_by(|a: AgEntry, b: AgEntry| a.since_ms.cmp(b.since_ms))
+    ended.sort_by(|a: AgEntry, b: AgEntry| b.since_ms.cmp(a.since_ms))
+    let out: Vec<AgEntry> = []
+    let more: u64 = 0
+    for i in 0..working.len() { if i < AG_SUB_MAX_WORKING { out.push(working[i].clone()) } else { more += 1 } }
+    for i in 0..ended.len() { if i < AG_SUB_MAX_ENDED { out.push(ended[i].clone()) } else { more += 1 } }
+    if out.len() > 0 { out[out.len() - 1].more = more }
+    out
+}
+
+/// The sidebar's rows: every session, each followed by its helpers.
+priv fn ag_rows(home: str, sessions: [AgEntry], before: [AgEntry], now_ms: i64) -> Vec<AgEntry> needs { std.sys.Fs } {
+    let out: Vec<AgEntry> = []
+    for s in sessions {
+        out.push(s.clone())
+        for sub in ag_subs(home, s, before, now_ms) { out.push(sub.clone()) }
+    }
+    out
 }

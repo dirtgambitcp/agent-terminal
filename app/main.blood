@@ -1961,11 +1961,13 @@ priv struct BtApp {
     /// Settings a slider changed, written once it has rested. Each is a key, a value and whether it is text.
     priv look_saves: Vec<(str, str, bool)> = [],
     priv look_save_ns: u64 = 0u64,
+    /// The sessions. `agent_rows` is what the sidebar shows: these and their helpers.
     priv agents: Vec<AgEntry> = [],
+    priv agent_rows: Vec<AgEntry> = [],
     /// An agent question is on its way, so the loop looks often.
     priv agents_asking: bool = false,
     priv agents_asked_ns: u64 = 0u64,
-    /// The panes that show a background agent, by what `claude attach` takes.
+    /// The panes that show a background agent, by what `claude attach` takes, or a helper, by its log.
     priv agent_panes: Vec<(str, AgPlace)> = [],
 }
 
@@ -3368,7 +3370,7 @@ priv fn bt_open_window(
     let _ = bt_bind_window_fonts(mut win, app.cfg, now_ns)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
-        win.model.agents = AgPanel { shown: app.cfg.agents_sidebar, loaded: app.agents_asked_ns != 0, entries: app.agents.clone() }
+        win.model.agents = AgPanel { shown: app.cfg.agents_sidebar, loaded: app.agents_asked_ns != 0, entries: app.agent_rows.clone() }
         let side: f32 = if app.cfg.agents_sidebar { AG_SIDEBAR_WIDTH_PT } else { 0.0 }
         let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0 + side)
         let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + metrics.pad_y * 2.0 + init_bar_h)
@@ -3545,7 +3547,7 @@ priv fn bt_count_running_in_tab(m: BtWinModel, tab_idx: u64) -> u64 {
     let count: u64 = 0u64
     for pid in pids {
         if bt_find_pane_idx(m.panes.view_of(), pid) is .Some(pi) {
-            if m.panes[pi].running {
+            if m.panes[pi].running && !m.panes[pi].is_viewer {
                 count += 1u64
             }
         }
@@ -3557,7 +3559,7 @@ priv fn bt_count_running_in_win(m: BtWinModel) -> u64 {
     let count: u64 = 0u64
     let i: u64 = 0u64
     while i < m.panes.len() {
-        if m.panes[i].running {
+        if m.panes[i].running && !m.panes[i].is_viewer {
             count += 1u64
         }
         i += 1u64
@@ -3600,7 +3602,7 @@ priv fn bt_request_close_pane(
     let title: str = ""
     if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
         let is_running: bool = app.wins[wi].model.panes[pi].running && !app.wins[wi].model.panes[pi].exited_banner
-        if app.cfg.confirm_close && is_running {
+        if app.cfg.confirm_close && is_running && !app.wins[wi].model.panes[pi].is_viewer {
             need_confirm = true
             title = app.wins[wi].model.panes[pi].title.clone()
         }
@@ -4267,20 +4269,33 @@ priv fn agents_sync_shown(
     }
 }
 
-/// Goes to the pane an agent runs in. A background agent without one gets a tab of its own.
+priv fn agent_tab_stopped(app: BtApp, there: AgPlace) -> bool {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), there.win_id) else { return false }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), there.pane) else { return false }
+    !app.wins[wi].model.panes[pi].running
+}
+
+/// Goes to the pane an agent runs in. A background agent without one gets a tab of its own, and so does
+/// a helper, whose tab follows its log.
 priv fn agent_open(
     mut app: BtApp,
     win_id: u64,
-    index: u64,
+    token: u64,
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if index >= app.wins[wi].model.agents.entries.len() { return }
+    let .Some(index) = ag_find_token(app.wins[wi].model.agents.entries, token) else { return }
     let entry = app.wins[wi].model.agents.entries[index].clone()
     let place = entry.place
-    if place is .None && !entry.attach_id.is_empty() {
-        for (id, there) in app.agent_panes { if id == entry.attach_id { place = .Some(there) } }
+    let stopped: Option<AgPlace> = .None
+    let tab_key = if entry.log.is_empty() { entry.attach_id.clone() } else { entry.log.clone() }
+    if place is .None && !tab_key.is_empty() {
+        for (id, there) in app.agent_panes { if id == tab_key { place = .Some(there) } }
+        if place is .Some(there) && agent_tab_stopped(app, there) {
+            stopped = place
+            place = .None
+        }
     }
     if place is .Some(there) {
         if bt_find_win_idx(app.wins.view_of(), there.win_id) is .Some(ti) {
@@ -4292,14 +4307,27 @@ priv fn agent_open(
             }
         }
     }
-    if entry.attach_id.is_empty() {
+    if tab_key.is_empty() {
         bt_set_toast(mut app, win_id, "This agent runs in another terminal", now_ns)
         return
     }
-    let claude = ag_claude_path(app.home)
-    let command = "'${std.text.replace(claude, "'", "'\\''")}' attach ${entry.attach_id}"
+    let command: str = if entry.log.is_empty() {
+        "${ag_quote(ag_claude_path(app.home))} attach ${entry.attach_id}"
+    } else {
+        let own = try { std.os.self_path()? } catch { std.os.Errno { .. } => "" }
+        if own.is_empty() {
+            bt_set_toast(mut app, win_id, "The agent's log could not be opened", now_ns)
+            return
+        }
+        "${ag_quote(own)} --watch-agent ${ag_quote(entry.log)}"
+    }
     if exec_new_tab_with(mut app, win_id, command, mux, now_ns) is .Some(pane) {
-        app.agent_panes.push((entry.attach_id.clone(), AgPlace { win_id, pane }))
+        app.agent_panes.push((tab_key, AgPlace { win_id, pane }))
+        if !entry.log.is_empty() {
+            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) { app.wins[wi].model.panes[pi].is_viewer = true }
+        }
+        // The tab whose program has stopped goes last, for a window without a pane closes.
+        if stopped is .Some(there) { bt_close_pane_force(mut app, there.win_id, there.pane, mux, now_ns) }
     }
 }
 
@@ -4759,7 +4787,7 @@ priv fn bt_handle_msg(
         .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .ToggleAgents => bt_exec_action(mut app, win_id, BtAction.ToggleAgents, mux, now_ns),
-        .AgentOpen(index) => agent_open(mut app, win_id, index, mux, now_ns),
+        .AgentOpen(token) => agent_open(mut app, win_id, token, mux, now_ns),
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -5104,6 +5132,14 @@ priv fn bt_drain_win_msgs(
             bt_handle_msg(mut app, win_id, msg, mux, now_ns)
         }
     }
+}
+
+/// Whether a point lies on the app's own controls, the bar at the top or the agents at the left, and
+/// not on a terminal.
+priv fn bt_over_controls(m: BtWinModel, px: f32, py: f32) -> bool {
+    let bar_h = bt_chrome_bar_height(m)
+    let side = ag_sidebar_width(m)
+    (bar_h > 0.0 && py < bar_h) || (side > 0.0 && px < side)
 }
 
 priv fn bt_scene_input(mut win: BtWin, ev: ui.engine.HostEvent, ptr_x: f32, ptr_y: f32) -> bool {
@@ -5647,7 +5683,7 @@ priv fn bt_handle_host_event(
             }
             return true
         }
-        if bar_h > 0.0 && py < bar_h {
+        if bt_over_controls(app.wins[wi].model, px, py) {
             if (app.wins[wi].pane_buttons_down & btn_bit) != 0u8 {
                 bt_clear_win_pointer_state(mut app.wins[wi])
             }
@@ -5741,8 +5777,17 @@ priv fn bt_handle_host_event(
                 return true
             }
         }
-        let in_bar: bool = bar_h > 0.0 && py < bar_h
+        let in_bar: bool = bt_over_controls(app.wins[wi].model, px, py)
         let bar_pressed: bool = app.wins[wi].bar_press_active
+        if in_bar {
+            // The terminals hear nothing of a pointer that has left them, so a link would stay lit.
+            for i in 0..app.wins[wi].model.panes.len() {
+                if app.wins[wi].model.panes[i].state.hover is .Some(_) {
+                    app.wins[wi].model.panes[i].state.hover = .None
+                    app.wins[wi].model.panes[i].state.dirty = true
+                }
+            }
+        }
         if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
             app.wins[wi].last_ptr_in_bar = in_bar
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
@@ -5825,6 +5870,12 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
+        if app.wins[wi].has_ptr && app.wins[wi].pane_buttons_down == 0u8 && py >= bar_h && bt_over_controls(app.wins[wi].model, px, py) {
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+            return true
+        }
         if !app.wins[wi].has_ptr || py >= bar_h {
             let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
             let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
@@ -5857,8 +5908,7 @@ priv fn bt_desired_cursor(win: BtWin) -> ui.PointerCursor {
     if win.dragging {
         want_cursor = if win.drag_dir == .Horizontal { .ResizeEW } else { .ResizeNS }
     } else if win.model.overlay is BtOverlay.None {
-        let bar_h: f32 = bt_chrome_bar_height(win.model)
-        if !(win.pane_buttons_down == 0u8 && win.has_ptr && bar_h > 0.0 && win.pointer_y < bar_h) {
+        if !(win.pane_buttons_down == 0u8 && win.has_ptr && bt_over_controls(win.model, win.pointer_x, win.pointer_y)) {
             let bounds: LyRect = bt_ws_bounds(win.model)
             let res: LyLayoutResult = ly_compute_rects(win.model.ws, bounds, BT_DIVIDER_PT)
             let hit_div: Option<LyDivider> = if win.pane_buttons_down == 0u8 && win.has_ptr {
@@ -6456,12 +6506,14 @@ priv fn agents_take(mut app: BtApp, answer: Result<str, str>) needs { LookWindow
                         }
                     }
                 }
-                app.agents = ag_merge(app.agents, move list, std.sys.Clock.wall().ns / 1_000_000)
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000
+                app.agents = ag_merge(app.agents, move list, now_ms)
+                app.agent_rows = ag_rows(app.home, app.agents, app.agent_rows, now_ms)
             }
         },
     }
     for i in 0..app.wins.len() {
-        let next = AgPanel { shown: app.wins[i].model.agents.shown, loaded: true, error: error.clone(), entries: app.agents.clone() }
+        let next = AgPanel { shown: app.wins[i].model.agents.shown, loaded: true, error: error.clone(), entries: app.agent_rows.clone() }
         if app.wins[i].model.agents != next {
             app.wins[i].model.agents = move next
             app.wins[i].model.dirty = true
@@ -6797,6 +6849,7 @@ priv fn dm_run(parsed: DmArgs) -> u8
     if parsed.show_version {
         return if dm_write_stdout(std.text.concat(VERSION, "\n")) { 0u8 } else { 1u8 }
     }
+    if parsed.watch is .Some(log) { return aw_run(log) }
     let use_full: bool = (parsed.mode is DmMode.Demo)
         || ((parsed.mode is DmMode.Local { .. }) && (parsed.screenshot is .None))
     if use_full {

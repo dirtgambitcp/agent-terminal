@@ -134,7 +134,7 @@ priv enum BtMsg {
     StepUnfocusedOpacity(i32),
     ToggleGlass,
     ToggleAgents,
-    /// The agent at this place in the list.
+    /// The agent this `ag_token` stands for.
     AgentOpen(u64),
     LookEdit(LookTarget),
     LookPreset(u32),
@@ -188,6 +188,8 @@ priv struct BtPaneEntry {
     /// The pane's pseudo-terminal, or -1, and the device number macOS knows its programs by.
     priv pty_fd: i32 = -1,
     priv tty: u64 = 0,
+    /// It only shows an agent's log, so closing it loses nothing and needs no question.
+    priv is_viewer: bool = false,
 }
 
 priv struct BtWinModel {
@@ -2908,14 +2910,14 @@ priv fn draw_agent(m: BtWinModel, pal: ChPalette, index: u64, mut v: ui.View<BtM
     } else {
         ag_state_label(a.state)
     }
-    v.row_ix(index, ui.Box {
+    v.row_ix(ag_token(a.key), ui.Box {
         h: .Fixed { pt: 44.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0),
         style: v.style(ui.Style {
             corners: .Squircle, radius: 9.0,
             ..press_fills(pal, ch_bg(pal, 1.0), if here { .Selected } else { .Idle })
         }),
     }) { mut v =>
-        v.on_click(.AgentOpen(index))
+        v.on_click(.AgentOpen(ag_token(a.key)))
         v.describe(ch_selection(here), "${a.name}, ${ag_state_label(a.state)}, ${second}")
         ch_dot(mut v, "dot", 8.0, agent_ink(pal, a.state))
         v.col("words", ui.Box.col(5.0)) { mut v =>
@@ -2932,6 +2934,35 @@ priv fn draw_agent(m: BtWinModel, pal: ChPalette, index: u64, mut v: ui.View<BtM
                 color: .Some(if a.state is (.NeedsYou | .Failed) { agent_ink(pal, a.state) } else { ch_muted(pal) }),
             }))
         }
+    }
+}
+
+/// A helper of the session above it, set in from the left.
+priv fn draw_helper(m: BtWinModel, pal: ChPalette, index: u64, mut v: ui.View<BtMsg>) {
+    let a = m.agents.entries[index]
+    let second: str = if a.detail.is_empty() { ag_state_label(a.state) } else { a.detail }
+    v.row_ix(ag_token(a.key), ui.Box {
+        h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 26.0, right: 9.0, top: 0.0, bottom: 0.0 },
+        style: v.style(ui.Style { corners: .Squircle, radius: 8.0, ..press_fills(pal, ch_bg(pal, 1.0), .Idle) }),
+    }) { mut v =>
+        v.on_click(.AgentOpen(ag_token(a.key)))
+        v.describe(ch_selection(false), "${a.name}, ${ag_state_label(a.state)}, ${second}")
+        ch_dot(mut v, "dot", 6.0, agent_ink(pal, a.state))
+        v.col("words", ui.Box.col(4.0)) { mut v =>
+            v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("name", ch_truncate_utf8(a.name, if a.age.is_empty() { 27 } else { 22 }), .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 11.5, ui.FACE_REGULAR))
+                if !a.age.is_empty() {
+                    v.text_box("age", a.age, .Hug, .Hug, ch_text_style(mut v, ch_muted(pal), 10.5, ui.FACE_REGULAR))
+                }
+            }
+            v.text_box("second", ch_truncate_utf8(second, 31), .Fill, .Hug, ch_text_style(mut v, ch_muted(pal), 10.5, ui.FACE_REGULAR))
+        }
+    }
+    if a.more > 0 {
+        v.text_box("more ${ag_token(a.key)}", "and ${a.more} more", .Fill, .Hug, v.style(ui.Style {
+            font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(ch_muted(pal)),
+            pad: ui.Insets { left: 40.0, right: 9.0, top: 3.0, bottom: 6.0 },
+        }))
     }
 }
 
@@ -2953,6 +2984,11 @@ priv fn draw_agents(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<Bt
                     font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ch_muted(pal)), pad: ui.Insets.xy(9.0, 10.0),
                 }))
             }
+            if panel.entries.len() > 0 && !panel.error.is_empty() {
+                v.text_box("stale", "Not up to date: ${panel.error}", .Fill, .Hug, v.style(ui.Style {
+                    font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ch_tone_ink(pal, .Warning)), pad: ui.Insets.xy(9.0, 6.0),
+                }))
+            }
             for group in AG_GROUPS {
                 let count = ag_count(panel.entries, group)
                 if count > 0 {
@@ -2961,8 +2997,13 @@ priv fn draw_agents(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<Bt
                             v.text_box("label", ag_group_label(group), .Fill, .Hug, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_SEMIBOLD))
                             v.text_box("count", "${count}", .Hug, .Hug, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
                         }
+                        // A helper stands under its session, whatever its own state is.
+                        let at = group
                         for i in 0..panel.entries.len() {
-                            if ag_group(panel.entries[i].state) == group { draw_agent(m, pal, i, mut v) }
+                            let is_helper = !panel.entries[i].log.is_empty()
+                            if !is_helper { at = ag_group(panel.entries[i].state) }
+                            if at != group { continue }
+                            if is_helper { draw_helper(m, pal, i, mut v) } else { draw_agent(m, pal, i, mut v) }
                         }
                     }
                 }
