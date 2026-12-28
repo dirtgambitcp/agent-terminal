@@ -2914,7 +2914,7 @@ priv fn agent_ink(pal: ChPalette, state: AgState) -> ui.Color {
         .NeedsYou => ch_tone_ink(pal, .Warning),
         .Failed => ch_tone_ink(pal, .Error),
         .Working => ui.Color.from_rgb(if pal.is_dark { 0x3FCF8E } else { 0x1E9E63 }, 1.0),
-        .Ready => ch_accent(pal, 1.0),
+        .Ready => ch_tone_ink(pal, .Info),
         .Done | .Stopped | .Closed => ch_quiet(pal),
     }
 }

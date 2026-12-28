@@ -1,3 +1,6 @@
+> This is the README of `bterm`, which Agent Terminal is built on. Links and paths in it refer to the
+> [Blood repository](https://github.com/anomalyco/blood). For Agent Terminal see [the main README](../README.md).
+
 # `apps/bterm`
 
 Standalone interactive terminal application (`bterm.main`, `namespace bterm`) hosting
