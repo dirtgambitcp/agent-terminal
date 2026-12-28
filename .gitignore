@@ -1,0 +1,5 @@
+.DS_Store
+/Agent Terminal.app/
+/agent-terminal
+/build/
+*.new

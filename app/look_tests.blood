@@ -1,0 +1,168 @@
+/// Own colours and the background picture, without a window.
+namespace bterm
+
+test "hex colours are read in both lengths and written one way" {
+    assert look_parse_hex("#1e2430") == .Some(0x1E2430)
+    assert look_parse_hex(" 1E2430 ") == .Some(0x1E2430)
+    assert look_parse_hex("#fa0") == .Some(0xFFAA00)
+    for bad in ["", "#", "#12", "#12345", "#1234567", "#12345g", "blue"] { assert look_parse_hex(bad) is .None }
+    assert look_hex(0x000A0F) == "#000a0f"
+}
+
+test "every colour survives the trip through the sliders" (seed: u64, mut random: std.Tape) {
+    let rgb = random.pick(0x1000000).to_u32()
+    assert look_from_hsl(look_to_hsl(rgb)) == rgb
+}
+
+test "a hue is kept while the colour has none" {
+    let grey = LookHsl { h: 0.6, s: 0.0, l: 0.4 }
+    let pick = LookPick { target: .Text, hsl: grey, rgb: .Some(look_from_hsl(grey)) }
+    assert look_pick_hsl(pick, look_from_hsl(grey)).h == 0.6
+    assert look_pick_hsl(pick, 0xFF0000).h == 0.0
+}
+
+test "own colours lie over the theme and leave the rest of it" {
+    let cfg = cfg_default()
+    let theme = ui.terminal.Theme.dark()
+    look_apply(mut theme, cfg)
+    assert theme == ui.terminal.Theme.dark()
+    cfg.background = "#0b1a2b"
+    look_apply(mut theme, cfg)
+    assert look_rgb(theme.bg) == 0x0B1A2B
+    assert theme.fg == ui.terminal.Theme.dark().fg
+    assert look_has_colors(cfg)
+}
+
+test "a light own background makes the window a light one" {
+    let cfg = cfg_default()
+    cfg.background = "#ffffff"
+    let (_, _, is_dark) = bt_resolve_active_theme(cfg, .None)
+    assert !is_dark
+}
+
+test "a picture fills the window or fits in it, in its own proportions" {
+    assert look_fit_size(.Fill, 200.0, 100.0, 400.0, 400.0) == (800.0, 400.0)
+    assert look_fit_size(.Fit, 200.0, 100.0, 400.0, 400.0) == (400.0, 200.0)
+    assert look_fit_size(.Fill, 0.0, 100.0, 400.0, 400.0) == (0.0, 0.0)
+}
+
+test "settings for colours and picture are read, checked and written back" {
+    let src = "foreground = \"D8DEE9\"\nbackground = \"#fff\"\ncursor_color = \"green\"\nbackground_image = \"~/a.png\"\nbackground_image_opacity = 3\nbackground_image_fit = \"fit\"\n"
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    assert load.config.foreground == "#d8dee9"
+    assert load.config.background == "#ffffff"
+    assert load.config.cursor_color == ""
+    assert load.config.background_image_opacity == 1.0
+    assert load.config.background_image_fit == .Fit
+    assert load.warnings.len() == 2
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.config == load.config
+    assert again.warnings.len() == 0
+}
+
+/// Two pixels side by side, red then blue.
+priv fn look_two_pixels() -> image.Image {
+    image.Image { w: 2u32, h: 1u32, pixels: [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8] }
+}
+
+test "phone photographs are turned upright" {
+    let right = look_upright(look_two_pixels(), 6u32)
+    assert right.w == 1u32 && right.h == 2u32 && right.pixels[0] == 255u8
+    let left = look_upright(look_two_pixels(), 8u32)
+    assert left.w == 1u32 && left.h == 2u32 && left.pixels[0] == 0u8
+    assert look_upright(look_two_pixels(), 3u32).pixels[0] == 0u8
+    let head: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8, 0u8, 34u8, 'E', 'x', 'i', 'f', 0u8, 0u8,
+        'M', 'M', 0u8, 42u8, 0u8, 0u8, 0u8, 8u8, 0u8, 1u8, 0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert look_orientation(head.view_of()) == 6u32
+    for cut in 0..head.len() { let _ = look_orientation(head[0..cut]) }
+}
+
+test "a file that is not a picture gives a reason, not a stop" {
+    assert look_decode(std.bytes.of_str("hello").view_of()) is .Err(_)
+    provide { std.sys.MemFs } { assert look_load_picture("/none.png") is .Err(_) }
+}
+
+test "dragging a slider on the Colours page sends the new value" {
+    let m = cht_model()
+    m.overlay = .Settings { tab: .Colours }
+    let scene = ui.Scene.open<BtMsg>(256u64, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let nodes = Vec.new<ui.engine.A11yNode>()
+    let removed = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let bar: Option<ui.Rect> = .None
+    for n in nodes {
+        let from = n.label_at.to_u64()
+        let to = from + n.label_len.to_u64()
+        if to <= bytes.len() && (std.text.from_utf8_slice(bytes.view_of()[from..to]) ?? "") == "Window opacity" {
+            bar = scene.rect_of(ui.Id { bits: n.id })
+        }
+    }
+    let .Some(r) = bar else { assert false; return }
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut m, .Down { x: r.x + r.w - 8.0, y }, bt_draw_window, bt_on_msg)
+    scene.input_with(mut m, .Move { x: r.x + r.w * 0.5, y }, bt_draw_window, bt_on_msg)
+    scene.input_with(mut m, .Up { x: r.x + r.w * 0.5, y }, bt_draw_window, bt_on_msg)
+    assert m.pending_msgs.len() >= 1
+    let .LookOpacity(x) = m.pending_msgs[m.pending_msgs.len() - 1] else { assert false; return }
+    assert x > 0.5 && x < 0.6
+}
+
+test "the Colours page changes the window at once and the file after a rest" {
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        std.sys.Fs.write("/config.toml", std.bytes.of_str("# mine\nfont_size = 14.0\n"))?
+        std.sys.Fs.write("/a.png", image.png_encode(look_two_pixels())?)?
+        let (cfg, store) = cio_load("/config.toml")
+        app.cfg = move cfg
+        app.cfg_store = move store
+
+        look_handle(mut app, 1u64, .LookEdit(.Background), mux, 0u64)
+        look_handle(mut app, 1u64, .LookPreset(0x0B1A2B), mux, 0u64)
+        look_handle(mut app, 1u64, .LookOpacity(0.5), mux, 0u64)
+        look_handle(mut app, 1u64, .LookOpacity(0.7), mux, 0u64)
+        assert look_rgb(app.wins[0].model.theme.bg) == 0x0B1A2B
+        look_sync_backdrop(mut app.wins[0], app.cfg)
+        assert app.wins[0].model.panes[0].state.bg_alpha == 0.7
+
+        app.cfg.background_image = "/a.png"
+        look_sync_backdrop(mut app.wins[0], app.cfg)
+        // This window has no GPU to hold the picture, so it says so and keeps its own ground.
+        assert app.wins[0].model.backdrop_error == "The picture could not be shown."
+        assert app.wins[0].model.panes[0].state.bg_alpha == 0.7
+        look_handle(mut app, 1u64, .LookRemoveImage, mux, 0u64)
+        look_sync_backdrop(mut app.wins[0], app.cfg)
+        assert app.wins[0].model.backdrop_error == ""
+
+        // One write each, however far the slider went.
+        assert app.look_saves.len() == 3
+        look_flush_saves(mut app, 0u64)
+        assert app.look_saves.len() == 0
+        let text = std.sys.Fs.read_text("/config.toml")?
+        assert text.contains("# mine\n") && text.contains("font_size = 14.0")
+        assert text.contains("background = \"#0b1a2b\"")
+        assert text.contains("background_opacity = 0.7") && !text.contains("0.5")
+    }
+}

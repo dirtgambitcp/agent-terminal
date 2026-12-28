@@ -1,0 +1,291 @@
+/// Own colours and background picture: colour parsing, HSL conversion, picture loading and fitting.
+/// Ours, not part of upstream `bterm`. Pure except for `look_load_picture`, which reads one file.
+namespace bterm
+
+/// Longest side kept from a background picture. Enough for a full-screen Retina window.
+priv const LOOK_MAX_SIDE: u32 = 3840u32
+priv const LOOK_MAX_FILE_BYTES: u64 = 67_108_864u64
+priv const LOOK_IMAGE_OPACITY: f32 = 0.35
+priv const LOOK_IMAGE_TYPES: [str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"]
+
+/// Which colour the sliders on the Colours page change.
+@derive(Copy, Eq, Show)
+priv enum LookTarget { Text, Background, Cursor }
+
+priv const LOOK_TARGETS: [LookTarget; 3] = [LookTarget.Text, LookTarget.Background, LookTarget.Cursor]
+
+/// `Fill` covers the window and crops what does not fit. `Fit` shows the whole picture.
+@derive(Copy, Eq, Hash, Show)
+priv enum LookFit { Fill, Fit }
+
+/// Hue, saturation and lightness, each from 0 to 1.
+@derive(Copy, Eq, Show)
+priv struct LookHsl { priv h: f32 = 0.0, priv s: f32 = 0.0, priv l: f32 = 0.0 }
+
+/// The colour being edited. Its hue outlives a pass through grey, black or white, which have none.
+@derive(Copy, Eq, Show)
+priv struct LookPick {
+    priv target: LookTarget = .Background,
+    priv hsl: LookHsl = LookHsl {},
+    /// The colour `hsl` stands for. A different current colour means `hsl` is out of date.
+    priv rgb: Option<u32> = .None,
+}
+
+/// A background picture that is on the GPU.
+@derive(Copy)
+priv struct LookBackdrop { priv image: ui.ImageId, priv w: f32, priv h: f32 }
+
+/// Reads `#rgb` or `#rrggbb`, with or without the `#`.
+priv fn look_parse_hex(raw: str) -> Option<u32> {
+    let text = raw.trim()
+    let from: u64 = if text.starts_with("#") { 1 } else { 0 }
+    let digits = text.len() - from
+    if digits != 3 && digits != 6 { return .None }
+    let out: u32 = 0u32
+    for i in from..text.len() {
+        let .Some(nibble) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        out = (out << 4u32) | nibble.to_u32()
+        if digits == 3 { out = (out << 4u32) | nibble.to_u32() }
+    }
+    .Some(out)
+}
+
+priv fn look_hex(rgb: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for i in 0..6 {
+        let at = ((rgb >> (20u32 - 4u32 * i.to_u32())) & 15u32).to_u64()
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+priv fn look_srgb(rgb: u32) -> ui.terminal.Srgb {
+    ui.terminal.Srgb { r: ((rgb >> 16u32) & 255u32).to_u8(), g: ((rgb >> 8u32) & 255u32).to_u8(), b: (rgb & 255u32).to_u8() }
+}
+
+priv fn look_rgb(c: ui.terminal.Srgb) -> u32 {
+    (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+priv fn look_unit(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn look_to_hsl(rgb: u32) -> LookHsl {
+    let r = ((rgb >> 16u32) & 255u32).to_f32() / 255.0
+    let g = ((rgb >> 8u32) & 255u32).to_f32() / 255.0
+    let b = (rgb & 255u32).to_f32() / 255.0
+    let hi = std.f32.max(r, std.f32.max(g, b))
+    let lo = std.f32.min(r, std.f32.min(g, b))
+    let l = (hi + lo) * 0.5
+    let d = hi - lo
+    if d <= 0.0 { return LookHsl { h: 0.0, s: 0.0, l } }
+    let s = d / (if l > 0.5 { 2.0 - hi - lo } else { hi + lo })
+    let sixth = if hi == r {
+        (g - b) / d + (if g < b { 6.0 } else { 0.0 })
+    } else if hi == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    }
+    LookHsl { h: sixth / 6.0, s, l }
+}
+
+priv fn look_hue_part(p: f32, q: f32, turn: f32) -> u32 {
+    let t = if turn < 0.0 { turn + 1.0 } else if turn > 1.0 { turn - 1.0 } else { turn }
+    let v = if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+    (look_unit(v) * 255.0 + 0.5).to_u32()
+}
+
+priv fn look_from_hsl(c: LookHsl) -> u32 {
+    let h = look_unit(c.h)
+    let s = look_unit(c.s)
+    let l = look_unit(c.l)
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    (look_hue_part(p, q, h + 1.0 / 3.0) << 16u32) | (look_hue_part(p, q, h) << 8u32) | look_hue_part(p, q, h - 1.0 / 3.0)
+}
+
+/// The sliders' position for `rgb`, keeping the one in `pick` while it still stands for that colour.
+priv fn look_pick_hsl(pick: LookPick, rgb: u32) -> LookHsl {
+    if pick.rgb == .Some(rgb) { pick.hsl } else { look_to_hsl(rgb) }
+}
+
+priv fn look_config_color(cfg: BtConfig, target: LookTarget) -> Option<u32> {
+    match target {
+        .Text => look_parse_hex(cfg.foreground),
+        .Background => look_parse_hex(cfg.background),
+        .Cursor => look_parse_hex(cfg.cursor_color),
+    }
+}
+
+priv fn look_has_colors(cfg: BtConfig) -> bool {
+    for target in LOOK_TARGETS { if look_config_color(cfg, target) is .Some(_) { return true } }
+    false
+}
+
+priv fn look_key(target: LookTarget) -> str {
+    match target { .Text => "foreground", .Background => "background", .Cursor => "cursor_color" }
+}
+
+priv fn look_label(target: LookTarget) -> str {
+    match target { .Text => "Text", .Background => "Background", .Cursor => "Cursor" }
+}
+
+priv fn look_theme_color(theme: ui.terminal.Theme, target: LookTarget) -> u32 {
+    look_rgb(match target { .Text => theme.fg, .Background => theme.bg, .Cursor => theme.cursor })
+}
+
+/// Lays the user's own colours over a theme.
+priv fn look_apply(mut theme: ui.terminal.Theme, cfg: BtConfig) {
+    if look_config_color(cfg, .Background) is .Some(rgb) {
+        // The letter under a block cursor is usually the ground colour. Keep it so.
+        if theme.cursor_text == theme.bg { theme.cursor_text = look_srgb(rgb) }
+        theme.bg = look_srgb(rgb)
+    }
+    if look_config_color(cfg, .Text) is .Some(rgb) { theme.fg = look_srgb(rgb) }
+    if look_config_color(cfg, .Cursor) is .Some(rgb) { theme.cursor = look_srgb(rgb) }
+}
+
+priv fn look_fit_label(fit: LookFit) -> str { match fit { .Fill => "Fill window", .Fit => "Whole picture" } }
+priv fn look_fit_str(fit: LookFit) -> str { match fit { .Fill => "fill", .Fit => "fit" } }
+priv fn look_fit_next(fit: LookFit) -> LookFit { match fit { .Fill => .Fit, .Fit => .Fill } }
+
+priv fn look_parse_fit(raw: str) -> Option<LookFit> {
+    if raw.eq_ignore_ascii_case("fill") { .Some(.Fill) } else if raw.eq_ignore_ascii_case("fit") { .Some(.Fit) } else { .None }
+}
+
+/// Size of a `w` by `h` picture in a window of `win_w` by `win_h`, in its own proportions.
+priv fn look_fit_size(fit: LookFit, w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
+    if !(w > 0.0) || !(h > 0.0) || !(win_w > 0.0) || !(win_h > 0.0) { return (0.0, 0.0) }
+    let across = win_w / w
+    let down = win_h / h
+    let k = match fit { .Fill => std.f32.max(across, down), .Fit => std.f32.min(across, down) }
+    (w * k, h * k)
+}
+
+/// The last part of a path, for the settings page.
+priv fn look_file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+priv fn look_expand_home(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with("~/") { "${home}${path[1..path.len()]}" } else { path.clone() }
+}
+
+priv fn look_be16(b: [u8], at: u64) -> u32 { (b[at].to_u32() << 8u32) | b[at + 1].to_u32() }
+
+/// How a camera held the picture, from 1 to 8, or 1 when a JPEG does not say. The decoder ignores it,
+/// so a phone photograph would lie on its side.
+priv fn look_orientation(b: [u8]) -> u32 {
+    if b.len() < 4 || b[0] != 0xFFu8 || b[1] != 0xD8u8 { return 1u32 }
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xFFu8 && b[at + 1] != 0xDAu8 {
+        let size = look_be16(b, at + 2).to_u64()
+        if size < 2 || at + 2 + size > b.len() { return 1u32 }
+        let start = at + 4
+        let end = at + 2 + size
+        if b[at + 1] == 0xE1u8 && size >= 16 && b[start] == 'E' && b[start + 1] == 'x' && b[start + 2] == 'i' && b[start + 3] == 'f' {
+            return look_tiff_orientation(b[start + 6..end])
+        }
+        at = end
+    }
+    1u32
+}
+
+priv fn look_read16(t: [u8], at: u64) -> u32 {
+    if t[0] == 'I' { (t[at + 1].to_u32() << 8u32) | t[at].to_u32() } else { look_be16(t, at) }
+}
+
+priv fn look_tiff_orientation(t: [u8]) -> u32 {
+    if t.len() < 10 { return 1u32 }
+    let low_first = t[0] == 'I'
+    let one = look_read16(t, 4)
+    let two = look_read16(t, 6)
+    let dir = (if low_first { (two << 16u32) | one } else { (one << 16u32) | two }).to_u64()
+    if dir + 2 > t.len() { return 1u32 }
+    for i in 0..look_read16(t, dir).to_u64() {
+        let entry = dir + 2 + 12 * i
+        if entry + 12 > t.len() { return 1u32 }
+        if look_read16(t, entry) == 0x0112u32 {
+            let v = look_read16(t, entry + 8)
+            return if v >= 1u32 && v <= 8u32 { v } else { 1u32 }
+        }
+    }
+    1u32
+}
+
+/// Turns the picture upright.
+priv fn look_upright(move src: image.Image, orientation: u32) -> image.Image {
+    if orientation <= 1u32 || orientation > 8u32 { return src }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let turned = orientation >= 5u32
+    let out_w = if turned { h } else { w }
+    let out_h = if turned { w } else { h }
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let (sx, sy) = match orientation {
+                2u32 => (w - 1 - x, y),
+                3u32 => (w - 1 - x, h - 1 - y),
+                4u32 => (x, h - 1 - y),
+                5u32 => (y, x),
+                6u32 => (y, h - 1 - x),
+                7u32 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            }
+            let at = (sy * w + sx) * 4
+            for c in 0..4 { pixels.push(src.pixels[at + c]) }
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels }
+}
+
+/// Decodes a picture, turned upright and no larger than a window needs.
+priv fn look_decode(bytes: [u8]) -> Result<image.Image, str> {
+    try {
+        let full = image.decode(bytes, image.Caps { max_pixels: 64_000_000 })?
+        let side = std.num.max(full.w, full.h)
+        let small = if side > LOOK_MAX_SIDE {
+            let k = LOOK_MAX_SIDE.to_f64() / side.to_f64()
+            let w = std.num.max(1u32, (full.w.to_f64() * k + 0.5).to_u32())
+            let h = std.num.max(1u32, (full.h.to_f64() * k + 0.5).to_u32())
+            image.resample(full, w, h, .Bilinear)?
+        } else {
+            move full
+        }
+        .Ok(look_upright(move small, look_orientation(bytes)))
+    } catch {
+        image.Error.Unsupported => .Err("This kind of picture cannot be read. Use PNG, JPEG or WebP."),
+        image.Error.PixelLimit { w, h } => .Err("The picture is too large (${w} by ${h})."),
+        image.Error.Malformed => .Err("The file is damaged or is not a picture."),
+    }
+}
+
+priv fn look_load_picture(path: str) -> Result<image.Image, str> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, str> = try {
+        if std.sys.Fs.stat(path)?.len > LOOK_MAX_FILE_BYTES {
+            .Err("The picture file is larger than 64 MB.")
+        } else {
+            .Ok(std.sys.Fs.read(path)?)
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("The picture was not found or cannot be opened."),
+    }
+    match move read {
+        .Ok(bytes) => look_decode(bytes.view_of()),
+        .Err(msg) => .Err(msg),
+    }
+}

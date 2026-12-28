@@ -1,0 +1,56 @@
+/// Standalone interactive terminal application (`bterm.main`, `namespace bterm`) hosting
+/// `pkg/ui/terminal` in a native `pkg/ui` window with `pkg/ui/desktop` link opening.
+Package {
+    name: "bterm"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "."
+    entry: "bterm.main"
+    deps: [
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    // One Mac source of its own, for see-through windows. The other FFI layers come from `pkg/ui/terminal`, `pkg/ui`, `pkg/ui/desktop`,
+    // `pkg/pty`, and `std.os.Libc`. `blood_ui_post_event` is bound via a `shareable` service in
+    // `main.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "agent_terminal_clear_windows", "agent_terminal_tty_of_fd", "agent_terminal_tty_of_pid"]
+        macos: Link {
+            c_sources: ["mac/clear_window.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation"]
+        }
+    }
+    batches: [
+        Batch { name: "args", include: ["args.blood"] }
+        Batch { name: "notif", include: ["notif.blood"] }
+        Batch { name: "themes", include: ["themes.blood"] }
+        Batch { name: "layout", include: ["layout.blood"] }
+        Batch { name: "config", include: ["config.blood", "look.blood"] }
+        Batch { name: "redact", include: ["redact.blood"] }
+        Batch { name: "config_io", include: ["config_io.blood"] }
+        Batch { name: "keymap", include: ["keymap.blood"] }
+        Batch { name: "cli_cmds", include: ["cli_cmds.blood"] }
+        Batch { name: "transport", include: ["transport.blood"] }
+        Batch { name: "agents", include: ["agents.blood"] }
+        Batch { name: "chrome", include: ["chrome.blood"] }
+        Batch { name: "inspector", include: ["inspector.blood"] }
+        Batch { name: "worker", include: ["worker.blood"] }
+        Batch { name: "bterm", marks: [.Leaf], include: ["main.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+    ]
+}

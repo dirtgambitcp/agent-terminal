@@ -1,0 +1,307 @@
+/// The agents running on this machine, for the sidebar: read from `claude agents --json --all`, which
+/// is the documented way to see Claude Code sessions from outside.
+namespace bterm
+
+priv const AG_REFRESH_NS: u64 = 3_000_000_000u64
+/// While an answer is on its way the loop looks this often.
+priv const AG_FETCH_TICK_NS: u64 = 25_000_000u64
+priv const AG_FETCH_LIMIT_NS: u64 = 15_000_000_000u64
+priv const AG_MAX_ANSWER_BYTES: u64 = 4_194_304
+priv const AG_MAX_AGENTS: u64 = 200
+/// A finished background agent leaves the list after this long.
+priv const AG_KEEP_ENDED_MS: i64 = 3_600_000
+
+/// In the order the sidebar lists them.
+@derive(Copy, Eq, Show)
+priv enum AgState {
+    NeedsYou,
+    Working,
+    Ready,
+    Done,
+    Failed,
+    Stopped,
+}
+
+@derive(Copy, Eq, Show)
+priv enum AgGroup {
+    NeedsYou,
+    Working,
+    Finished,
+}
+
+priv const AG_GROUPS: [AgGroup; 3] = [.NeedsYou, .Working, .Finished]
+
+/// Which pane of which window an agent runs in.
+@derive(Copy, Eq, Show)
+priv struct AgPlace {
+    win_id: u64,
+    pane: PaneId,
+}
+
+@derive(Eq, Show)
+priv struct AgEntry {
+    /// The session id, or what else tells this agent from the others.
+    key: str,
+    /// Set for background agents: what `claude attach` takes.
+    attach_id: str = "",
+    name: str,
+    project: str,
+    /// Zero without a live process.
+    pid: u64 = 0,
+    state: AgState,
+    /// What it waits for, in plain words, or empty.
+    detail: str = "",
+    started_ms: i64 = 0,
+    /// When it got into `state`, or zero when that is not known.
+    since_ms: i64 = 0,
+    /// `since_ms` as the sidebar shows it.
+    age: str = "",
+    place: Option<AgPlace> = .None,
+}
+
+@derive(Eq, Show)
+priv struct AgPanel {
+    shown: bool = false,
+    /// An answer has come in, so an empty list means no agents.
+    loaded: bool = false,
+    error: str = "",
+    entries: Vec<AgEntry> = [],
+}
+
+priv fn ag_group(state: AgState) -> AgGroup {
+    match state {
+        .NeedsYou => .NeedsYou,
+        .Working => .Working,
+        .Ready | .Done | .Failed | .Stopped => .Finished,
+    }
+}
+
+priv fn ag_group_label(group: AgGroup) -> str {
+    match group {
+        .NeedsYou => "Needs you",
+        .Working => "Working",
+        .Finished => "Finished",
+    }
+}
+
+priv fn ag_state_label(state: AgState) -> str {
+    match state {
+        .NeedsYou => "Needs you",
+        .Working => "Working",
+        .Ready => "Your turn",
+        .Done => "Done",
+        .Failed => "Failed",
+        .Stopped => "Stopped",
+    }
+}
+
+/// `state` belongs to background agents and says more than `status`, which any live process has.
+priv fn ag_state_of(state: str, status: str) -> AgState {
+    match state {
+        "working" => if status == "waiting" { .NeedsYou } else { .Working },
+        "blocked" => .NeedsYou,
+        "done" => .Done,
+        "failed" => .Failed,
+        "stopped" => .Stopped,
+        _ => match status {
+            "busy" => .Working,
+            "waiting" => .NeedsYou,
+            _ => .Ready,
+        },
+    }
+}
+
+priv fn ag_waiting_label(waiting_for: str) -> str {
+    match waiting_for {
+        "" => "",
+        "permission prompt" => "Asks for permission",
+        "input needed" => "Has a question",
+        "sandbox request" => "Asks to leave the sandbox",
+        "worker request" => "A helper asks",
+        "dialog open" => "A dialog is open",
+        _ => dm_sanitize_line_bounded(waiting_for, 80, true),
+    }
+}
+
+/// The folder an agent works in, by its last name. The home folder is `~`.
+priv fn ag_project(cwd: str, home: str) -> str {
+    let end = cwd.len()
+    while end > 1 && cwd.byte(end - 1) == '/' { end -= 1 }
+    let path = cwd[0..end]
+    if path.is_empty() { return "" }
+    if path == home { return "~" }
+    dm_sanitize_line_bounded(look_file_name(path), 80, true)
+}
+
+/// Whether `id` can go into a shell command as it is.
+priv fn ag_is_plain_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 || id.byte(0) == '-' { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ag_parse_one(c: std.json.Cursor, home: str) -> AgEntry fails { std.json.Bad } {
+    let session = c.opt_str("sessionId")? ?? ""
+    let id = c.opt_str("id")? ?? ""
+    let pid = c.opt_u64("pid")? ?? 0
+    let state = ag_state_of(c.opt_str("state")? ?? "", c.opt_str("status")? ?? "")
+    let project = ag_project(c.opt_str("cwd")? ?? "", home)
+    let name = dm_sanitize_line_bounded(c.opt_str("name")? ?? "", 160, true)
+    AgEntry {
+        key: if !session.is_empty() { session } else if !id.is_empty() { id.clone() } else { "pid ${pid}" },
+        attach_id: if ag_is_plain_id(id) { id } else { "" },
+        name: if !name.is_empty() { name } else if !project.is_empty() { project.clone() } else { "Agent" },
+        project,
+        pid,
+        state,
+        detail: if state == .NeedsYou { ag_waiting_label(c.opt_str("waitingFor")? ?? "") } else { "" },
+        started_ms: c.opt_i64("startedAt")? ?? 0,
+    }
+}
+
+/// Reads the whole answer. An entry it cannot read is left out and the others still show.
+priv fn ag_parse(text: str, home: str) -> Option<Vec<AgEntry>> {
+    let out: Vec<AgEntry> = []
+    try {
+        let bytes = std.bytes.of_str(text)
+        let list = std.json.Cursor.new(bytes.view_of())
+        while list.next_elem()? is .Some(item) {
+            if out.len() >= AG_MAX_AGENTS { break }
+            let one: Result<AgEntry, std.json.Bad> = try { ag_parse_one(item, home)? }
+            if move one is .Ok(entry) { out.push(move entry) }
+        }
+        .Some(move out)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// How long since `since_ms`, coarse enough that a row changes once a minute at most.
+priv fn ag_age(since_ms: i64, now_ms: i64) -> str {
+    if since_ms <= 0 || now_ms < since_ms { return "" }
+    let minutes = (now_ms - since_ms) / 60_000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes} min" }
+    let hours = minutes / 60
+    if hours < 24 { return "${hours} h" }
+    "${hours / 24} d"
+}
+
+priv fn ag_find(entries: [AgEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Carries over what the answer does not say: since when an agent is in its state. A background agent
+/// that had ended before it was first seen is old news and stays out.
+priv fn ag_merge(before: [AgEntry], move now: Vec<AgEntry>, now_ms: i64) -> Vec<AgEntry> {
+    let out: Vec<AgEntry> = []
+    for entry in move now {
+        let known = ag_find(before, entry.key)
+        let ended = entry.pid == 0 && (entry.state is (.Done | .Failed | .Stopped))
+        if known is .Some(i) {
+            if before[i].state == entry.state {
+                if entry.since_ms == 0 { entry.since_ms = before[i].since_ms }
+            } else if entry.since_ms == 0 {
+                entry.since_ms = now_ms
+            }
+        } else if ended {
+            continue
+        }
+        if ended && now_ms - entry.since_ms > AG_KEEP_ENDED_MS { continue }
+        entry.age = ag_age(entry.since_ms, now_ms)
+        let at = out.len()
+        while at > 0 && out[at - 1].started_ms > entry.started_ms { at -= 1 }
+        let _ = try { out.insert(at, move entry)? }
+    }
+    out
+}
+
+priv fn ag_count(entries: [AgEntry], group: AgGroup) -> u64 {
+    let n: u64 = 0
+    for e in entries { if ag_group(e.state) == group { n += 1 } }
+    n
+}
+
+/// Where Claude Code is. An app opened from Finder does not have the shell's `PATH`, so the usual
+/// places come first.
+priv fn ag_claude_path(home: str) -> str needs { std.sys.Fs } {
+    for path in ["${home}/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+        if cio_path_exists(path) { return path.clone() }
+    }
+    "claude"
+}
+
+/// One question to Claude Code on its way.
+priv struct AgFetch {
+    child: std.sys.IoChild,
+    answer: std.bytes.Bytes,
+}
+
+priv enum AgStep {
+    Waiting(AgFetch),
+    Answer(str),
+    Failed(str),
+}
+
+priv fn ag_fetch_start(claude: str, home: str) -> Result<AgFetch, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(claude)
+    cmd.args = ["agents", "--json", "--all"]
+    cmd.cwd = home.clone()
+    cmd.timeout_ns = AG_FETCH_LIMIT_NS
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    try {
+        .Ok(AgFetch { child: std.sys.spawn_io(cmd, options)?, answer: std.bytes.Bytes.new() })
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(
+            if kind is .NotFound { "Claude Code was not found" } else { "Claude Code could not be started" },
+        ),
+    }
+}
+
+priv fn ag_fetch_stop(move fetch: AgFetch) needs { std.sys.Process } {
+    let AgFetch { child, .. } = move fetch
+    child.abort()
+}
+
+/// Takes what has arrived without waiting for more.
+priv fn ag_fetch_step(move fetch: AgFetch) -> AgStep needs { std.sys.Process } {
+    let AgFetch { child, answer } = move fetch
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { child.read_stdout_within(mut answer, 0)? }
+        match got {
+            .Ok(0) => break,
+            .Ok(_) => if answer.len() > AG_MAX_ANSWER_BYTES {
+                child.abort()
+                return .Failed("Claude Code gave too long an answer")
+            },
+            .Err(err) => {
+                if err.kind is .TimedOut { return .Waiting(AgFetch { child: move child, answer: move answer }) }
+                child.abort()
+                return .Failed("Claude Code gave no answer")
+            }
+        }
+    }
+    let exit: Result<std.sys.Exit, std.sys.IoError> = try { child.close_exit()? }
+    if exit is .Ok(.Code(0)) { .Answer(answer.into_str_lossy()) } else { .Failed("Claude Code gave no answer") }
+}
+
+/// Since when a live session is in its state, from the file Claude Code keeps for it. The file is not
+/// a promised interface, so anything unexpected only means that no time is shown.
+priv fn ag_since(home: str, pid: u64) -> i64 needs { std.sys.Fs } {
+    if pid == 0 { return 0 }
+    try {
+        let text = std.sys.Fs.read_text("${home}/.claude/sessions/${pid}.json")?
+        let bytes = std.bytes.of_str(text)
+        std.json.Cursor.new(bytes.view_of()).opt_i64("statusUpdatedAt")? ?? 0
+    } catch {
+        _ => 0,
+    }
+}

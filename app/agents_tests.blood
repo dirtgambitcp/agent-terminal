@@ -1,0 +1,151 @@
+/// The agent list without a running Claude Code.
+namespace bterm
+
+priv fn agt_answer() -> str {
+    r#"[
+      {"id":"a1b2c3d4","cwd":"/Users/me/work/charts/","kind":"background","startedAt":3000,"sessionId":"s-back","name":"fix the build","state":"blocked"},
+      {"pid":11,"cwd":"/Users/me","kind":"interactive","startedAt":2000,"sessionId":"s-ask","name":"ask","status":"waiting","waitingFor":"permission prompt"},
+      {"pid":12,"cwd":"/Users/me/films","kind":"interactive","startedAt":1000,"sessionId":"s-busy","status":"busy","new_field":{"a":[1]}},
+      {"pid":13,"cwd":7,"kind":"interactive","startedAt":1000},
+      {"pid":14,"cwd":"/Users/me/films","kind":"interactive","startedAt":4000,"sessionId":"s-idle","name":"idle","status":"idle"},
+      {"id":"old","cwd":"/x","kind":"background","startedAt":5,"sessionId":"s-old","name":"old","state":"done"}
+    ]"#
+}
+
+test "the answer of claude agents is read, and an entry it cannot read is left out" {
+    let .Some(list) = ag_parse(agt_answer(), "/Users/me") else { assert false; return }
+    assert list.len() == 5
+    assert list[0].state == .NeedsYou && list[0].project == "charts" && list[0].attach_id == "a1b2c3d4"
+    assert list[1].state == .NeedsYou && list[1].detail == "Asks for permission" && list[1].project == "~"
+    assert list[2].state == .Working && list[2].name == "films" && list[2].pid == 12
+    assert list[3].state == .Ready
+    assert list[4].state == .Done
+    for bad in ["", "null", "{}", "[{", "not json"] { assert ag_parse(bad, "/Users/me") is .None }
+    let .Some(none) = ag_parse("[]", "") else { assert false; return }
+    assert none.len() == 0
+}
+
+test "agents keep their order and their time, and old ended ones stay out" {
+    let .Some(first) = ag_parse(agt_answer(), "/Users/me") else { assert false; return }
+    let a = ag_merge([], move first, 1_000_000)
+    assert a.len() == 4
+    assert a[0].key == "s-busy" && a[1].key == "s-ask" && a[2].key == "s-back" && a[3].key == "s-idle"
+    assert a[0].since_ms == 0 && a[0].age == ""
+
+    let text = std.text.replace(agt_answer(), "\"status\":\"busy\"", "\"status\":\"idle\"")
+    let .Some(second) = ag_parse(text, "/Users/me") else { assert false; return }
+    let b = ag_merge(a, move second, 2_000_000)
+    assert b[0].state == .Ready && b[0].since_ms == 2_000_000 && b[0].age == "now"
+    let .Some(third) = ag_parse(text, "/Users/me") else { assert false; return }
+    let c = ag_merge(b, move third, 2_000_000 + 5 * 60_000)
+    assert c[0].age == "5 min"
+
+    // One that ends while it is watched stays for a while.
+    let done = std.text.replace(agt_answer(), "\"state\":\"blocked\"", "\"state\":\"done\"")
+    let .Some(fourth) = ag_parse(done, "/Users/me") else { assert false; return }
+    let d = ag_merge(c, move fourth, 3_000_000)
+    assert d[2].key == "s-back" && d[2].state == .Done
+    let .Some(fifth) = ag_parse(done, "/Users/me") else { assert false; return }
+    assert ag_find(ag_merge(d, move fifth, 3_000_000 + AG_KEEP_ENDED_MS + 1), "s-back") is .None
+}
+
+test "ages are short" {
+    assert ag_age(0, 5) == "" && ag_age(10, 5) == ""
+    assert ag_age(1, 59_000) == "now"
+    assert ag_age(1, 60_001) == "1 min"
+    assert ag_age(1, 3 * 3_600_000 + 1) == "3 h"
+    assert ag_age(1, 49 * 3_600_000) == "2 d"
+}
+
+test "only a plain id goes into a command" {
+    assert ag_is_plain_id("a4202f8b") && ag_is_plain_id("a-b_C9")
+    for bad in ["", "-x", "a b", "a;ls", "$(x)", "a'b", "a/b"] { assert !ag_is_plain_id(bad) }
+}
+
+test "the time comes from the session file, and a strange file gives none" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.claude/sessions")?
+        std.sys.Fs.write("/h/.claude/sessions/5.json", std.bytes.of_str("{\"status\":\"busy\",\"statusUpdatedAt\":77}"))?
+        std.sys.Fs.write("/h/.claude/sessions/6.json", std.bytes.of_str("oops"))?
+        assert ag_since("/h", 5) == 77
+        assert ag_since("/h", 6) == 0 && ag_since("/h", 7) == 0 && ag_since("/h", 0) == 0
+    }
+}
+
+test "the sidebar takes its width from the panes, draws every group, and a click opens the agent" {
+    let m = cht_model()
+    m.win_w = 900.0
+    let full = bt_ws_bounds(m)
+    let .Some(list) = ag_parse(agt_answer(), "/Users/me") else { assert false; return }
+    m.agents = AgPanel { shown: true, loaded: true, entries: ag_merge([], move list, 1_000_000) }
+    let less = bt_ws_bounds(m)
+    assert less.x == AG_SIDEBAR_WIDTH_PT && less.w == full.w - AG_SIDEBAR_WIDTH_PT
+
+    let scene = ui.Scene.open<BtMsg>(512u64, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let nodes = Vec.new<ui.engine.A11yNode>()
+    let removed = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let row: Option<ui.Rect> = .None
+    for n in nodes {
+        let from = n.label_at.to_u64()
+        let to = from + n.label_len.to_u64()
+        if to > bytes.len() { continue }
+        if (std.text.from_utf8_slice(bytes.view_of()[from..to]) ?? "") == "ask" {
+            row = scene.rect_of(ui.Id { bits: n.id })
+        }
+    }
+    let .Some(r) = row else { assert false; return }
+    scene.input_with(mut m, .Down { x: r.x + 5.0, y: r.y + 4.0 }, bt_draw_window, bt_on_msg)
+    scene.input_with(mut m, .Up { x: r.x + 5.0, y: r.y + 4.0 }, bt_draw_window, bt_on_msg)
+    assert m.pending_msgs.len() == 1 && m.pending_msgs[0] == .AgentOpen(1)
+
+    m.win_w = 400.0
+    assert ag_sidebar_width(m) == 0.0
+}
+
+test "opening an agent goes to its pane, and says so when it runs elsewhere" {
+    provide {
+        ui.WindowHost,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.Env.Test,
+        std.sys.Fs.Empty,
+        std.sys.Process.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ui.desktop.Host.Memory,
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+    } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        let p0 = app.wins[0].model.panes[0].id
+        let p1 = app.wins[0].model.panes[1].id
+        assert ly_active_pane(app.wins[0].model.ws) == .Some(p0)
+        let here = AgEntry { key: "a", name: "a", project: "x", state: .Working, place: .Some(AgPlace { win_id: 1, pane: p1 }) }
+        let elsewhere = AgEntry { key: "b", name: "b", project: "x", state: .Working }
+        app.wins[0].model.agents = AgPanel { shown: true, loaded: true, entries: [move here, move elsewhere] }
+
+        agent_open(mut app, 1u64, 1, mux, 0u64)
+        assert ly_active_pane(app.wins[0].model.ws) == .Some(p0)
+        assert app.wins[0].model.toast == "This agent runs in another terminal"
+        agent_open(mut app, 1u64, 0, mux, 0u64)
+        assert ly_active_pane(app.wins[0].model.ws) == .Some(p1)
+        agent_open(mut app, 1u64, 9, mux, 0u64)
+
+        bt_exec_action(mut app, 1u64, .ToggleAgents, mux, 0u64)
+        assert !app.wins[0].model.agents.shown && !app.cfg.agents_sidebar
+        bt_exec_action(mut app, 1u64, .ToggleAgents, mux, 0u64)
+        assert app.wins[0].model.agents.shown
+    }
+}
