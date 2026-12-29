@@ -168,9 +168,21 @@ priv fn cfg_parse_bool_str(raw: str) -> Option<bool> {
 
 priv const MA_MAX_MACHINES: u64 = 16
 
-/// `name` or `name:port` as its two parts. A name goes to `ssh` as one word that is not an option.
+/// What the user calls a computer and what comes after it, for `Name = host`. The first is empty without one.
+priv fn ma_label(spec: str) -> (str, str) {
+    let i = spec.len()
+    while i > 0 {
+        i -= 1
+        if spec.byte(i) == '=' { return (dm_sanitize_line_bounded(spec[0..i], 64, true), spec[i + 1..spec.len()].trim().clone()) }
+    }
+    ("", spec.clone())
+}
+
+/// `host` or `host:port` as its two parts, with or without `Name =` before it. A name goes to `ssh` as one word that is not an option.
 priv fn ma_split(spec: str) -> Option<(str, u64)> {
-    let parts = spec.split(":")
+    let (label, address) = ma_label(spec)
+    if label.is_empty() && address != spec { return .None }
+    let parts = address.split(":")
     if parts.len() == 0 || parts.len() > 2 { return .None }
     let name = parts[0].clone()
     if name.is_empty() || name.len() > 128 || name.byte(0) == '-' { return .None }
@@ -276,7 +288,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
                     if item is .Str(s) && ma_split(s) is .Some(_) {
                         if names.len() < MA_MAX_MACHINES && !names.contains(s) { names.push(s.clone()) }
                     } else {
-                        warnings.push("invalid entry in machines: expected \"name\" or \"name:port\"")
+                        warnings.push("invalid entry in machines: expected \"host\", \"host:port\" or \"Name = host:port\"")
                     }
                 }
                 cfg.machines = names

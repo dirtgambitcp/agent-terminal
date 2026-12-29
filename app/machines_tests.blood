@@ -4,9 +4,15 @@ namespace bterm
 test "a computer in the settings is a name ssh takes, with or without a port" {
     assert ma_split("box1") == .Some(("box1", 0))
     assert ma_split("me@10.0.0.7:8000") == .Some(("me@10.0.0.7", 8000))
-    for bad in ["", ":80", "-oProxyCommand=x", "a b", "a;b", "a'b", "a:0", "a:70000", "a:x", "a:1:2", "$$(x)"] { assert ma_split(bad) is .None }
-    assert ma_name("box1:8888") == "box1"
-    assert ma_command("-v") is .None
+    for bad in ["", ":80", "-oProxyCommand", "a b", "a;b", "a'b", "a:0", "a:70000", "a:x", "a:1:2", "$$(x)"] { assert ma_split(bad) is .None }
+    assert ma_name("box1:8888") == "box1" && ma_host("box1:8888") == "box1"
+    assert ma_split("DGX Spark 1 = box1:8888") == .Some(("box1", 8888))
+    assert ma_name("DGX Spark 1 = box1:8888") == "DGX Spark 1" && ma_host("DGX Spark 1 = box1:8888") == "box1"
+    for bad in ["= box1", "DGX Spark 1 =", "DGX Spark 1", "A = -v", "A = -oProxyCommand", "A = b c"] { assert ma_split(bad) is .None }
+    assert ma_command("-v") is .None && ma_command("A = -v") is .None
+    // The label goes nowhere near ssh.
+    let .Some(odd) = ma_command("-oProxyCommand=x") else { assert false; return }
+    assert odd.args[odd.args.len() - 2] == "x" && !odd.args.contains("-oProxyCommand")
     let .Some(cmd) = ma_command("box1:8888") else { assert false; return }
     let last = cmd.args[cmd.args.len() - 1]
     assert cmd.args[cmd.args.len() - 2] == "box1" && cmd.args[cmd.args.len() - 3] == "--"
@@ -14,8 +20,8 @@ test "a computer in the settings is a name ssh takes, with or without a port" {
 }
 
 test "the settings keep good computers and say which are not" {
-    let .Ok(parsed) = cfg_parse_toml("machines = [\"box1:8888\", \"box2\", \"box1:8888\", \"-x\", 7]\n") else { assert false; return }
-    assert parsed.config.machines == ["box1:8888", "box2"]
+    let .Ok(parsed) = cfg_parse_toml("machines = [\"box1:8888\", \"Box two = box2\", \"box1:8888\", \"-x\", 7]\n") else { assert false; return }
+    assert parsed.config.machines == ["box1:8888", "Box two = box2"]
     assert parsed.warnings.len() == 2
 }
 

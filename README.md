@@ -2,7 +2,7 @@
 
 A terminal for the Mac that keeps an eye on your [Claude Code](https://code.claude.com) agents.
 
-![The list of agents at the left with the load of other computers under it, and one agent's work at the right](docs/screenshot.png)
+![The list of agents at the left with the load of four DGX Sparks under it, and one agent's work at the right](docs/screenshot.png)
 
 It is a full terminal with tabs, splits, themes and a drop-down window, plus a list at the left that shows
 every Claude Code session on your Mac and the agents working inside each one.
@@ -14,8 +14,9 @@ every Claude Code session on your Mac and the agents working inside each one.
 - **Know when you are needed.** When an agent asks a question or wants permission, you get a notification and
   a number on the Dock icon. If you are already in Agent Terminal, it says so in the window instead, and if
   you are looking at that session it stays quiet.
-- **Watch your other computers.** GPU load, temperature, power and memory of the machines you name, at the
-  foot of the list, with how fast a model server on them is writing. Click one to open `ssh` to it.
+- **Watch your DGX Sparks.** GPU load, temperature, power and memory of each NVIDIA DGX Spark, at the foot of
+  the list, with how fast the model on them is writing. Click one to open `ssh` to it. Other Linux computers
+  with an NVIDIA GPU work too.
 - **Make it yours.** Your own colours, a background picture and a see-through window.
 
 ## What you need
@@ -54,11 +55,16 @@ send notifications. Say yes, or turn it on later in System Settings, under Notif
 Settings are kept in `~/.config/agent-terminal/config.toml`. The two for agents are `agents_sidebar` and
 `agent_alerts`.
 
-To see how busy other computers are, name them there as you would for `ssh`, with `:port` for one that runs a
-model server:
+To see how busy your DGX Sparks are, list them there: the name to show, then the host as you would give it to
+`ssh`, with `:port` for one that runs a model server:
 
 ```toml
-machines = ["gpu1:8000", "gpu2"]
+machines = [
+  "DGX Spark 1 = spark1:8000",
+  "DGX Spark 2 = spark2",
+  "DGX Spark 3 = spark3",
+  "DGX Spark 4 = spark4",
+]
 ```
 
 You must be able to log in to them with a key, without a password. They need Linux, and `nvidia-smi` for the

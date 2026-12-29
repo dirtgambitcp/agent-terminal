@@ -4814,7 +4814,7 @@ priv fn bt_handle_msg(
         .AgentOpen(token) => agent_open(mut app, win_id, token, mux, now_ns),
         .MachineOpen(index) => {
             if index < app.machines.len() {
-                let _ = exec_new_tab_with(mut app, win_id, "ssh ${ma_name(app.machines[index].spec)}", mux, now_ns)
+                let _ = exec_new_tab_with(mut app, win_id, "ssh ${ma_host(app.machines[index].spec)}", mux, now_ns)
             }
         }
         .CloseOverlay => {

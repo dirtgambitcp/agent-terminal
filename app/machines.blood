@@ -69,7 +69,14 @@ priv struct MaLink {
     heard_ns: u64,
 }
 
-priv fn ma_name(spec: str) -> str { if ma_split(spec) is .Some((name, _)) { name } else { spec.clone() } }
+/// What `ssh` takes, or empty.
+priv fn ma_host(spec: str) -> str { if ma_split(spec) is .Some((host, _)) { host } else { "" } }
+
+/// What the sidebar calls it.
+priv fn ma_name(spec: str) -> str {
+    let (label, _) = ma_label(spec)
+    if label.is_empty() { ma_host(spec) } else { label }
+}
 
 priv fn ma_reading(line: str) -> Option<MaReading> {
     let w = std.text.split_whitespace(line)
