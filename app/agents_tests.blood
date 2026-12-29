@@ -29,7 +29,7 @@ test "agents keep their order and their time, and old ended ones stay out" {
     let .Some(first) = ag_parse(agt_answer(), "/Users/me") else { assert false; return }
     let a = ag_merge([], move first, 1_000_000, 1_000_000)
     assert a.len() == 4
-    assert a[0].key == "s-busy" && a[1].key == "s-ask" && a[2].key == "s-back" && a[3].key == "s-idle"
+    assert a[0].key == "pid 12" && a[1].key == "pid 11" && a[2].key == "s-back" && a[3].key == "pid 14" && a[0].session == "s-busy"
     assert a[0].since_ms == 0 && a[0].age == ""
 
     let text = std.text.replace(agt_answer(), "\"status\":\"busy\"", "\"status\":\"idle\"")
@@ -102,7 +102,7 @@ test "the sidebar takes its width from the panes, draws every group, and a click
     let .Some(r) = row else { assert false; return }
     scene.input_with(mut m, .Down { x: r.x + 5.0, y: r.y + 4.0 }, bt_draw_window, bt_on_msg)
     scene.input_with(mut m, .Up { x: r.x + 5.0, y: r.y + 4.0 }, bt_draw_window, bt_on_msg)
-    assert m.pending_msgs.len() == 1 && m.pending_msgs[0] == .AgentOpen(ag_token("s-ask"))
+    assert m.pending_msgs.len() == 1 && m.pending_msgs[0] == .AgentOpen(ag_token("pid 11"))
 
     m.win_w = 400.0
     assert ag_sidebar_width(m) == 0.0
@@ -203,8 +203,8 @@ test "a session's helpers follow it: those at work first, a few that ended, and 
             agt_put("${dir}/agent-d${i}.meta.json", r#"{"description":"ended","finished":true}"#)?
         }
         let now = ag_modified_ms("${dir}/agent-a.jsonl") + 1_000
-        let session = AgEntry { key: "s-1", name: "s", project: "x", state: .Working }
-        let other = AgEntry { key: "s-2", name: "t", project: "x", state: .Ready }
+        let session = AgEntry { key: "s-1", session: "s-1", name: "s", project: "x", state: .Working }
+        let other = AgEntry { key: "s-2", session: "s-2", name: "t", project: "x", state: .Ready }
         let rows = ag_rows("/h", [session.clone(), other.clone()], [], now)
         assert rows.len() == 1 + 2 + AG_SUB_MAX_ENDED + 1
         assert rows[0].key == "s-1" && rows[rows.len() - 1].key == "s-2"
@@ -232,7 +232,10 @@ test "a session's helpers follow it: those at work first, a few that ended, and 
 
         session.started_ms = now
         for r in ag_rows("/h", [session.clone()], [], now) { assert r.state != .Working || r.log.is_empty() }
-        session.key = "../s-1"
+        let twice = session.clone()
+        twice.key = "again"
+        assert ag_rows("/h", [session.clone(), twice.clone()], [], now).len() == ag_rows("/h", [session.clone()], [], now).len() + 1
+        session.session = "../s-1"
         assert ag_rows("/h", [session.clone()], [], now).len() == 1
     }
 }
@@ -508,11 +511,31 @@ test "a session that begins to wait alerts once, where the user is not looking, 
         agents_hear(mut app, mux, 8u64)
         assert ly_active_pane(app.wins[0].model.ws) == .Some(p1)
 
+        // Two that begin at once are both named.
+        app.wins[0].model.is_focused = true
+        let _ = ly_focus_pane(mut app.wins[0].model.ws, p0)
+        let working = app.agent_rows.clone()
+        for i in 0..2 { working[i].state = .Working; app.agent_rows[i].state = .NeedsYou }
+        agents_settle(mut app, working, false, 9u64)
+        assert app.wins[0].model.toast == "2 agents need you: near, far"
+        assert ui.desktop.MemoryDesktopCtrl.current_badge() == .Some("2")
+        // Quitting takes back what is still up.
+        let gone = ui.desktop.MemoryDesktopCtrl.dismissed_notifications().len()
+        let rows = app.agent_rows.clone()
+        agents_quit(mut app)
+        assert ui.desktop.MemoryDesktopCtrl.dismissed_notifications().len() == gone + 2 && ui.desktop.MemoryDesktopCtrl.current_badge() is .None
+        app.agent_rows = move rows
+        app.agent_rows[1].state = .Working
+        app.wins[0].model.is_focused = false
+        let _ = ly_focus_pane(mut app.wins[0].model.ws, p1)
+        app.agent_waits.push("near")
+        ui.desktop.MemoryDesktopCtrl.reset()
+
         // One in another terminal is found by the list. With alerts off nothing is said.
         let before = app.agent_rows.clone()
         app.agent_rows[1].state = .NeedsYou
         agents_settle(mut app, before.clone(), false, 9u64)
-        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 2 && ui.desktop.MemoryDesktopCtrl.current_badge() == .Some("2")
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 1 && ui.desktop.MemoryDesktopCtrl.current_badge() == .Some("2")
         app.cfg.agent_alerts = false
         agents_settle(mut app, before.clone(), false, 10u64)
         assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None && app.agent_waits.len() == 0
@@ -524,4 +547,17 @@ test "a session that begins to wait alerts once, where the user is not looking, 
         agent_drop_report(mut app, AgPlace { win_id: 1, pane: p1 })
         assert app.wins[0].model.panes[1].report is .None
     }
+}
+
+test "a session open twice is two rows, and /clear keeps its row" {
+    let two = r#"[{"pid":1,"cwd":"/x","kind":"interactive","startedAt":1,"sessionId":"s","status":"idle"},{"pid":2,"cwd":"/x","kind":"interactive","startedAt":2,"sessionId":"s","status":"waiting"}]"#
+    let .Some(first) = ag_parse(two, "") else { assert false; return }
+    let a = ag_merge([], move first, 1_000, 0)
+    assert a.len() == 2 && a[0].key != a[1].key
+    // The second waits already, so it is no news.
+    let .Some(second) = ag_parse(two, "") else { assert false; return }
+    for row in ag_merge(a, move second, 4_000, 0) { assert !ag_is_new_wait(row, a, false) }
+    let .Some(cleared) = ag_parse(std.text.replace(two, "\"s\",\"status\":\"idle\"", "\"t\",\"status\":\"idle\""), "") else { assert false; return }
+    let b = ag_merge(a, move cleared, 7_000, 0)
+    assert b.len() == 2 && b[0].key == a[0].key && b[0].session == "t" && b[0].state == .Ready
 }

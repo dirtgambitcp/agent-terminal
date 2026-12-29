@@ -52,8 +52,11 @@ priv struct AgPlace {
 
 @derive(Eq, Show)
 priv struct AgEntry {
-    /// The session id, or what else tells this agent from the others.
+    /// What tells this agent from the others. A session in a terminal goes by its process: it can be
+    /// open twice under one session id, and `/clear` gives it another.
     key: str,
+    /// Claude Code's session id, or empty.
+    session: str = "",
     /// Set for background agents: what `claude attach` takes.
     attach_id: str = "",
     name: str,
@@ -255,7 +258,8 @@ priv fn ag_parse_one(c: std.json.Cursor, home: str) -> AgEntry fails { std.json.
     let project = ag_project(c.opt_str("cwd")? ?? "", home)
     let name = dm_sanitize_line_bounded(c.opt_str("name")? ?? "", 160, true)
     AgEntry {
-        key: if !session.is_empty() { session } else if !id.is_empty() { id.clone() } else { "pid ${pid}" },
+        key: if id.is_empty() && pid != 0 { "pid ${pid}" } else if !session.is_empty() { session.clone() } else if !id.is_empty() { id.clone() } else { "pid ${pid}" },
+        session,
         attach_id: if ag_is_plain_id(id) { id } else { "" },
         name: if !name.is_empty() { name } else if !project.is_empty() { project.clone() } else { "Agent" },
         project,
@@ -661,7 +665,7 @@ priv fn ag_sub_one(log: str, has_result: bool, session: AgEntry, before: [AgEntr
 
 /// The helpers of one session: those at work in the order they started, then those that ended last.
 priv fn ag_subs(home: str, session: AgEntry, before: [AgEntry], now_ms: i64) -> Vec<AgEntry> needs { std.sys.Fs } {
-    let dir = ag_sub_dir(home, session.key)
+    let dir = ag_sub_dir(home, session.session)
     if dir.is_empty() { return [] }
     let logs: Vec<(str, bool)> = []
     ag_add_logs(dir, [], mut logs)
@@ -692,7 +696,11 @@ priv fn ag_subs(home: str, session: AgEntry, before: [AgEntry], now_ms: i64) -> 
 priv fn ag_rows(home: str, sessions: [AgEntry], before: [AgEntry], now_ms: i64) -> Vec<AgEntry> needs { std.sys.Fs } {
     let out: Vec<AgEntry> = []
     for s in sessions {
+        let shown = false
+        for o in out { if !s.session.is_empty() && o.session == s.session { shown = true } }
         out.push(s.clone())
+        // Open twice, a session has its helpers under the first.
+        if shown { continue }
         for sub in ag_subs(home, s, before, now_ms) { out.push(sub.clone()) }
     }
     out

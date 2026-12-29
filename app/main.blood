@@ -6590,7 +6590,8 @@ priv fn agents_settle(mut app: BtApp, before: Vec<AgEntry>, first: bool, now_ns:
     for row in app.agent_rows {
         if app.cfg.agent_alerts && ag_is_new_wait(row, before, first) { news.push(row.clone()) }
     }
-    for row in news { agent_alert(mut app, row, now_ns) }
+    for row in news { agent_alert(mut app, row) }
+    if news.len() > 0 { agents_say_waits(mut app, news, now_ns) }
     agents_forget_waits(mut app)
     for i in 0..app.wins.len() {
         let next = AgPanel { shown: app.wins[i].model.agents.shown, loaded: true, error: app.agents_error.clone(), entries: app.agent_rows.clone() }
@@ -6601,26 +6602,53 @@ priv fn agents_settle(mut app: BtApp, before: Vec<AgEntry>, first: bool, now_ns:
     }
 }
 
-/// Tells the user that a session waits, unless they are looking at it: in the window they are in, or
-/// else with a notification and a jump of the Dock icon.
-priv fn agent_alert(mut app: BtApp, row: AgEntry, now_ns: u64) needs { LookWindowSys, ui.desktop.Host, std.Log } {
-    if agent_place(app, row) is .Some(there) && agent_in_view(app, there) { return }
-    if !app.agent_waits.contains(row.key) { app.agent_waits.push(row.key.clone()) }
-    let what: str = if row.detail.is_empty() { "Waiting for your answer" } else { row.detail.clone() }
+/// Says in the window the user is in which sessions wait. All of them at once: a second message would
+/// take the first one's place.
+priv fn agents_say_waits(mut app: BtApp, news: [AgEntry], now_ns: u64) {
+    let names: Vec<str> = []
+    let what: str = ""
+    for row in app.agent_rows {
+        if !app.agent_waits.contains(row.key) || row.state != .NeedsYou { continue }
+        names.push(ch_truncate_utf8(row.name, 40))
+        what = agent_wants(row)
+    }
+    // Nothing new to say when the news is in front of the user.
+    let unseen = false
+    for row in news { if app.agent_waits.contains(row.key) { unseen = true } }
+    if !unseen || names.len() == 0 { return }
+    let text = if names.len() == 1 { "${names[0]} needs you: ${ch_truncate_utf8(what, 80)}" } else {
+        ch_truncate_utf8("${names.len()} agents need you: ${std.text.join(names, ", ")}", 160)
+    }
     for i in 0..app.wins.len() {
         if app.wins[i].model.is_focused {
             let id = app.wins[i].model.win_id
-            bt_set_toast(mut app, id, "${ch_truncate_utf8(row.name, 40)} needs you: ${ch_truncate_utf8(what, 80)}", now_ns)
+            bt_set_toast(mut app, id, text, now_ns)
             return
         }
     }
+}
+
+priv fn agent_wants(row: AgEntry) -> str { if row.detail.is_empty() { "Waiting for your answer" } else { row.detail.clone() } }
+
+/// Notes that a session waits, unless the user is looking at it. With the app in the background it
+/// posts a notification and lets the Dock icon jump.
+priv fn agent_alert(mut app: BtApp, row: AgEntry) needs { LookWindowSys, ui.desktop.Host, std.Log } {
+    if agent_place(app, row) is .Some(there) && agent_in_view(app, there) { return }
+    if !app.agent_waits.contains(row.key) { app.agent_waits.push(row.key.clone()) }
+    for win in app.wins { if win.model.is_focused { return } }
     let _ = LookWindowSys.bounce()
     try {
-        ui.desktop.notify(ui.desktop.Notification { title: "${row.name} needs you", body: what, identifier: .Some(ag_note_id(row.key)) })?
+        ui.desktop.notify(ui.desktop.Notification { title: "${row.name} needs you", body: agent_wants(row), identifier: .Some(ag_note_id(row.key)) })?
     } catch {
         ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => {}
         ui.desktop.Error.Failed { message } => std.Log.log(.Warn, "bterm", "failed to post an agent's notification", [.Str("error", message)]),
     }
+}
+
+/// Takes back every alert when the app quits: nobody would do it later.
+priv fn agents_quit(mut app: BtApp) needs { ui.desktop.Host } {
+    app.agent_rows = []
+    agents_forget_waits(mut app)
 }
 
 /// Takes back the alerts that are dealt with, and keeps the number on the Dock icon right.
@@ -6848,6 +6876,7 @@ priv fn bt_run_app_inner(
         .None => {}
     }
     look_flush_saves(mut app, std.sys.Clock.now())
+    agents_quit(mut app)
     bt_close_all(mut app, mux)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
 }
