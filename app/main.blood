@@ -1977,6 +1977,9 @@ priv struct BtApp {
     priv agents_asked_ns: u64 = 0u64,
     /// The panes that show a background agent, by what `claude attach` takes, or a helper, by its log.
     priv agent_panes: Vec<(str, AgPlace)> = [],
+    /// The computers of the settings, as the sidebar shows them.
+    priv machines: Vec<MaMachine> = [],
+    priv machines_ns: u64 = 0u64,
 }
 
 /// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
@@ -3386,6 +3389,7 @@ priv fn bt_open_window(
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
         win.model.agents = AgPanel { shown: app.cfg.agents_sidebar, loaded: app.agents_asked_ns != 0, entries: app.agent_rows.clone() }
+        win.model.machines = app.machines.clone()
         let side: f32 = if app.cfg.agents_sidebar { AG_SIDEBAR_WIDTH_PT } else { 0.0 }
         let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0 + side)
         let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + metrics.pad_y * 2.0 + init_bar_h)
@@ -4808,6 +4812,11 @@ priv fn bt_handle_msg(
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
         .AgentOpen(token) => agent_open(mut app, win_id, token, mux, now_ns),
+        .MachineOpen(index) => {
+            if index < app.machines.len() {
+                let _ = exec_new_tab_with(mut app, win_id, "ssh ${ma_name(app.machines[index].spec)}", mux, now_ns)
+            }
+        }
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -6742,6 +6751,41 @@ priv fn agents_step(
     move next
 }
 
+/// One look at the computers of the settings. Nothing is connected while the sidebar is hidden.
+priv fn machines_step(mut app: BtApp, move links: Vec<MaLink>, now_ns: u64) -> Vec<MaLink> needs { std.sys.Process } {
+    if app.is_headless || (app.machines_ns != 0 && dm_elapsed_ns(app.machines_ns, now_ns) < MA_STEP_NS) { return move links }
+    app.machines_ns = now_ns
+    let want: Vec<str> = if app.cfg.agents_sidebar { app.cfg.machines.clone() } else { [] }
+    let have: Vec<str> = []
+    for link in links { have.push(link.spec.clone()) }
+    let next: Vec<MaLink> = []
+    if want != have {
+        for link in move links { ma_stop(move link) }
+        app.machines = []
+        for spec in want {
+            app.machines.push(MaMachine { spec: spec.clone() })
+            next.push(ma_start(spec, now_ns))
+        }
+    } else {
+        let i: u64 = 0
+        for link in move links {
+            next.push(ma_step(move link, mut app.machines[i], now_ns))
+            i += 1
+        }
+    }
+    machines_show(mut app)
+    move next
+}
+
+priv fn machines_show(mut app: BtApp) {
+    for i in 0..app.wins.len() {
+        if app.wins[i].model.machines != app.machines {
+            app.wins[i].model.machines = app.machines.clone()
+            app.wins[i].model.dirty = true
+        }
+    }
+}
+
 priv fn bt_run_app_inner(
     mut app: BtApp,
     parsed: DmArgs,
@@ -6769,6 +6813,7 @@ priv fn bt_run_app_inner(
     }
     bt_sync_hotkey(mut app, mux, now0)
     let agents: Option<AgFetch> = .None
+    let links: Vec<MaLink> = []
     while !app.quitting && app.wins.len() > 0u64 {
         app.quit_prompted_this_tick = false
         let now_ns: u64 = std.sys.Clock.now()
@@ -6844,6 +6889,7 @@ priv fn bt_run_app_inner(
         agents_sync_shown(mut app, mux, post_ns)
         agents = agents_step(mut app, move agents, post_ns)
         agents_hear(mut app, mux, post_ns)
+        links = machines_step(mut app, move links, post_ns)
         // Before the poll below, which would read the old file back over what a slider has just set.
         if app.look_saves.len() > 0 && dm_elapsed_ns(app.look_save_ns, post_ns) >= LOOK_SAVE_REST_NS {
             look_flush_saves(mut app, post_ns)
@@ -6875,6 +6921,7 @@ priv fn bt_run_app_inner(
         .Some(on_its_way) => ag_fetch_stop(move on_its_way),
         .None => {}
     }
+    for link in move links { ma_stop(move link) }
     look_flush_saves(mut app, std.sys.Clock.now())
     agents_quit(mut app)
     bt_close_all(mut app, mux)

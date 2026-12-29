@@ -1,0 +1,228 @@
+/// The load of other computers, for the foot of the sidebar. Each one is reached with the user's own
+/// `ssh`, over which a small loop sends one line of readings every few seconds. The loop ends by itself
+/// when the connection does.
+namespace bterm
+
+/// How often the connections are looked at. The loop is awake more often than this anyway.
+priv const MA_STEP_NS: u64 = 500_000_000u64
+priv const MA_RETRY_NS: u64 = 15_000_000_000u64
+/// Without a line for this long the last readings are no longer shown.
+priv const MA_SILENT_NS: u64 = 15_000_000_000u64
+priv const MA_MAX_PENDING_BYTES: u64 = 65_536
+
+/// One line per round: `load`, uptime, GPU %, °C, W, memory %, then what the model server is doing:
+/// answers being written, answers waiting, tokens written since it started. `-` stands for what the
+/// computer cannot tell, and `x` for a model server that does not answer.
+priv const MA_SCRIPT: str = r#"while :; do
+g=$(nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | awk -F, '$1!~/N/{n++;u+=$1;if($2+0>t)t=$2+0;w+=$3}END{if(n)printf "%d %d %d",u/n,t,w;else printf "- - -"}')
+m=$(awk '/^MemTotal/{t=$2}/^MemAvailable/{a=$2}END{if(t)printf "%d",100*(t-a)/t;else printf "-"}' /proc/meminfo 2>/dev/null)
+s="- - -"
+[ PORT -gt 0 ] && s=$(curl -s -m 2 http://127.0.0.1:PORT/metrics 2>/dev/null | awk '/^[a-z_:]*requests_running[{ ]/{r+=$NF;k=1}/^[a-z_:]*requests_waiting[{ ]/{q+=$NF}/^[a-z_:]*generation_tokens_total[{ ]/{g+=$NF}END{if(k)printf "%d %d %.0f",r,q,g;else printf "x x x"}')
+echo "load $(cut -d" " -f1 /proc/uptime) $g ${m:--} $s" || exit
+sleep 3
+done"#
+
+@derive(Copy, Eq, Show)
+priv enum MaState {
+    Connecting,
+    Up,
+    Silent,
+}
+
+@derive(Copy, Eq, Show)
+priv enum MaModel {
+    /// No port was given, so nothing is asked.
+    None,
+    Silent,
+    /// `tokens_per_s` is not known until the second line.
+    Up { running: u64, waiting: u64, tokens_per_s: Option<u64> },
+}
+
+/// What one line says.
+@derive(Copy, Eq, Show)
+priv struct MaReading {
+    uptime_s: f64,
+    gpu: Option<u64> = .None,
+    celsius: Option<u64> = .None,
+    watts: Option<u64> = .None,
+    memory: Option<u64> = .None,
+    model: MaModel = .None,
+    tokens: u64 = 0,
+}
+
+/// A computer as the sidebar shows it.
+@derive(Eq, Show)
+priv struct MaMachine {
+    /// As the settings have it: what `ssh` takes, and a port when it runs a model server.
+    spec: str,
+    state: MaState = .Connecting,
+    last: Option<MaReading> = .None,
+}
+
+/// The connection to one computer.
+priv struct MaLink {
+    spec: str,
+    child: Option<std.sys.IoChild>,
+    got: std.bytes.Bytes,
+    /// When it was started or, without a child, when it ended.
+    since_ns: u64,
+    heard_ns: u64,
+}
+
+priv fn ma_name(spec: str) -> str { if ma_split(spec) is .Some((name, _)) { name } else { spec.clone() } }
+
+priv fn ma_reading(line: str) -> Option<MaReading> {
+    let w = std.text.split_whitespace(line)
+    if w.len() != 9 || w[0] != "load" { return .None }
+    let .Some(uptime_s) = cfg_parse_f64_opt(w[1]) else { return .None }
+    let model: MaModel = if w[6] == "-" {
+        .None
+    } else if dm_parse_u64(w[6]) is .Some(running) && dm_parse_u64(w[7]) is .Some(waiting) {
+        .Up { running, waiting, tokens_per_s: .None }
+    } else {
+        .Silent
+    }
+    .Some(MaReading {
+        uptime_s, model,
+        gpu: dm_parse_u64(w[2]), celsius: dm_parse_u64(w[3]), watts: dm_parse_u64(w[4]), memory: dm_parse_u64(w[5]),
+        tokens: dm_parse_u64(w[8]) ?? 0,
+    })
+}
+
+/// Puts a new reading in, with the speed since the one before it. A server or a computer that has
+/// started again counts from zero, which gives no speed.
+priv fn ma_put(mut machine: MaMachine, reading: MaReading) {
+    let next = reading
+    if next.model is .Up { running, waiting, .. } && machine.last is .Some(old) && old.model is .Up { .. } {
+        let gone = next.uptime_s - old.uptime_s
+        if gone > 0.5 && next.tokens >= old.tokens {
+            next.model = .Up { running, waiting, tokens_per_s: .Some(((next.tokens - old.tokens).to_f64() / gone + 0.5).to_u64()) }
+        }
+    }
+    machine.last = .Some(next)
+    machine.state = .Up
+}
+
+/// Takes the whole lines out of `got` and leaves the one still being written. True when a reading came.
+priv fn ma_take(mut machine: MaMachine, mut got: std.bytes.Bytes) -> bool {
+    let text = got.clone().into_str_lossy()
+    let pieces = text.split("\n")
+    if pieces.len() < 2 {
+        if got.len() > MA_MAX_PENDING_BYTES { got = std.bytes.Bytes.new() }
+        return false
+    }
+    let news = false
+    for i in 0..pieces.len() - 1 {
+        if ma_reading(pieces[i]) is .Some(reading) {
+            ma_put(mut machine, reading)
+            news = true
+        }
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_str(pieces[pieces.len() - 1])
+    got = move rest
+    news
+}
+
+/// "62 °C · 27 W · memory 94%"
+priv fn ma_detail(machine: MaMachine) -> str {
+    if machine.state == .Connecting { return "Connecting…" }
+    let .Some(r) = machine.last else { return "Not answering" }
+    if machine.state == .Silent { return "Not answering" }
+    let parts: Vec<str> = []
+    if r.celsius is .Some(n) { parts.push("${n} °C") }
+    if r.watts is .Some(n) { parts.push("${n} W") }
+    if r.memory is .Some(n) { parts.push("memory ${n}%") }
+    if r.gpu is .None { parts.push("no GPU reading") }
+    std.text.join(parts, " · ")
+}
+
+/// What the model servers do together, or empty when no computer has one. True when one is silent.
+priv fn ma_model_words(machines: [MaMachine]) -> (str, bool) {
+    let any = false
+    let running: u64 = 0
+    let waiting: u64 = 0
+    let speed: u64 = 0
+    let measured = false
+    for m in machines {
+        if m.state != .Up { continue }
+        let .Some(r) = m.last else { continue }
+        match r.model {
+            .None => {}
+            .Silent => return ("model not answering", true),
+            .Up { running: now, waiting: queue, tokens_per_s } => {
+                any = true
+                running += now
+                waiting += queue
+                if tokens_per_s is .Some(n) {
+                    speed += n
+                    measured = true
+                }
+            }
+        }
+    }
+    if !any { return ("", false) }
+    if running == 0 && waiting == 0 && speed == 0 { return ("model idle", false) }
+    let queue = if waiting > 0 { ", ${waiting} waiting" } else { "" }
+    if !measured { return ("model busy${queue}", false) }
+    ("${speed} tokens/s${queue}", false)
+}
+
+priv fn ma_command(spec: str) -> Option<std.sys.Command> {
+    let .Some((name, port)) = ma_split(spec) else { return .None }
+    let cmd = std.sys.command("/usr/bin/ssh")
+    let script = std.text.replace(MA_SCRIPT, "PORT", "${port}")
+    // Never a question: nobody would see it. A dead connection is noticed within ten seconds.
+    cmd.args = [
+        "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+        "-o", "ClearAllForwardings=yes", "--", name, "exec sh -c ${ag_quote(script)}",
+    ]
+    .Some(cmd)
+}
+
+priv fn ma_start(spec: str, now_ns: u64) -> MaLink needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child: Option<std.sys.IoChild> = match ma_command(spec) {
+        .None => .None,
+        .Some(cmd) => try { .Some(std.sys.spawn_io(cmd, options)?) } catch { std.sys.IoError { .. } => .None },
+    }
+    MaLink { spec: spec.clone(), child: move child, got: std.bytes.Bytes.new(), since_ns: now_ns, heard_ns: now_ns }
+}
+
+priv fn ma_stop(move link: MaLink) needs { std.sys.Process } {
+    let MaLink { child, .. } = move link
+    match move child {
+        .Some(running) => running.abort(),
+        .None => {}
+    }
+}
+
+/// Takes what has arrived over one connection, and starts it again some time after it has ended.
+priv fn ma_step(move link: MaLink, mut machine: MaMachine, now_ns: u64) -> MaLink needs { std.sys.Process } {
+    let MaLink { spec, child, got, since_ns, heard_ns } = move link
+    match move child {
+        .None => {
+            if dm_elapsed_ns(since_ns, now_ns) >= MA_RETRY_NS { return ma_start(spec, now_ns) }
+            MaLink { spec, child: .None, got: move got, since_ns, heard_ns }
+        }
+        .Some(running) => {
+            let ended = false
+            loop {
+                let read: Result<u64, std.sys.IoError> = try { running.read_stdout_within(mut got, 0)? }
+                match read {
+                    .Ok(0) => { ended = true; break }
+                    .Ok(_) => if got.len() > MA_MAX_PENDING_BYTES { break },
+                    .Err(err) => { ended = !(err.kind is .TimedOut); break }
+                }
+            }
+            if ma_take(mut machine, mut got) { heard_ns = now_ns }
+            if ended {
+                running.abort()
+                machine.state = .Silent
+                return MaLink { spec, child: .None, got: std.bytes.Bytes.new(), since_ns: now_ns, heard_ns }
+            }
+            if dm_elapsed_ns(heard_ns, now_ns) >= MA_SILENT_NS { machine.state = .Silent }
+            MaLink { spec, child: .Some(move running), got: move got, since_ns, heard_ns }
+        }
+    }
+}

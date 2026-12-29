@@ -117,6 +117,7 @@ test "cfg_clone deep-copies all fields independently" {
         background: "#0b1a2b",
         cursor_color: "#ffb454",
         agents_sidebar: false,
+        machines: ["box1", "me@10.0.0.7:8000"],
         background_image: "/tmp/hills.png",
         background_image_opacity: 0.2,
         background_image_fit: .Fit,

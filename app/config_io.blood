@@ -182,6 +182,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         cursor_color: cfg.cursor_color.clone(),
         agents_sidebar: cfg.agents_sidebar,
         agent_alerts: cfg.agent_alerts,
+        machines: cfg.machines.clone(),
         background_image: cfg.background_image.clone(),
         background_image_opacity: cfg.background_image_opacity,
         background_image_fit: cfg.background_image_fit,

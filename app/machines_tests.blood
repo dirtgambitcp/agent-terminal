@@ -1,0 +1,102 @@
+/// The load of other computers without any of them.
+namespace bterm
+
+test "a computer in the settings is a name ssh takes, with or without a port" {
+    assert ma_split("box1") == .Some(("box1", 0))
+    assert ma_split("me@10.0.0.7:8000") == .Some(("me@10.0.0.7", 8000))
+    for bad in ["", ":80", "-oProxyCommand=x", "a b", "a;b", "a'b", "a:0", "a:70000", "a:x", "a:1:2", "$$(x)"] { assert ma_split(bad) is .None }
+    assert ma_name("box1:8888") == "box1"
+    assert ma_command("-v") is .None
+    let .Some(cmd) = ma_command("box1:8888") else { assert false; return }
+    let last = cmd.args[cmd.args.len() - 1]
+    assert cmd.args[cmd.args.len() - 2] == "box1" && cmd.args[cmd.args.len() - 3] == "--"
+    assert last.contains("http://127.0.0.1:8888/metrics") && last.contains("[ 8888 -gt 0 ]") && !last.contains("PORT")
+}
+
+test "the settings keep good computers and say which are not" {
+    let .Ok(parsed) = cfg_parse_toml("machines = [\"box1:8888\", \"box2\", \"box1:8888\", \"-x\", 7]\n") else { assert false; return }
+    assert parsed.config.machines == ["box1:8888", "box2"]
+    assert parsed.warnings.len() == 2
+}
+
+test "a line is read, and speed comes from two of them" {
+    let m = MaMachine { spec: "box1:8888" }
+    assert ma_detail(m) == "Connecting…"
+    let got = std.bytes.Bytes.new()
+    got.push_str("Welcome to box1\nload 100.00 96 62 32 94 1 0 7000\nload 103.0")
+    assert ma_take(mut m, mut got)
+    assert m.state == .Up && ma_detail(m) == "62 °C · 32 W · memory 94%"
+    assert ma_model_words([m.clone()]) == ("model busy", false)
+    assert !ma_take(mut m, mut got)
+    got.push_str("0 40 60 20 94 2 3 7330\n")
+    assert ma_take(mut m, mut got) && got.len() == 0
+    let .Some(r) = m.last else { assert false; return }
+    assert r.gpu == .Some(40) && r.model == .Up { running: 2, waiting: 3, tokens_per_s: .Some(110) }
+    assert ma_model_words([m.clone(), MaMachine { spec: "box2" }]) == ("110 tokens/s, 3 waiting", false)
+
+    // The model server starts again and counts from zero.
+    got.push_str("load 106.00 0 50 10 20 0 0 5\n")
+    assert ma_take(mut m, mut got)
+    assert ma_model_words([m.clone()]) == ("model idle", false)
+    got.push_str("load 109.00 0 50 10 20 x x x\n")
+    assert ma_take(mut m, mut got)
+    assert ma_model_words([m.clone()]) == ("model not answering", true)
+
+    m.state = .Silent
+    assert ma_detail(m) == "Not answering" && ma_model_words([m.clone()]) == ("", false)
+}
+
+test "a computer without a GPU or a model server still shows what it can" {
+    let m = MaMachine { spec: "nas" }
+    let got = std.bytes.Bytes.new()
+    got.push_str("load 9.50 - - - 31 - - -\n")
+    assert ma_take(mut m, mut got)
+    assert ma_detail(m) == "memory 31% · no GPU reading" && ma_model_words([m.clone()]) == ("", false)
+    for bad in ["", "load", "load x 1 2 3 4 5 6 7", "load 1.0 1 2 3 4 5 6", "hello 1.0 1 2 3 4 5 6 7"] { assert ma_reading(bad) is .None }
+}
+
+test "an ended connection is shown and tried again later" {
+    provide { std.sys.Process.Test } {
+        let m = MaMachine { spec: "box1", state: .Up }
+        let link = MaLink { spec: "box1", child: .None, got: std.bytes.Bytes.new(), since_ns: 1_000, heard_ns: 1_000 }
+        let next = ma_step(move link, mut m, 1_000 + MA_RETRY_NS - 1)
+        assert next.since_ns == 1_000
+        ma_stop(move next)
+    }
+}
+
+test "the computers stand under the agents, and a click opens one" {
+    let m = cht_model()
+    m.win_w = 900.0
+    m.win_h = 700.0
+    m.agents = AgPanel { shown: true, loaded: true }
+    let up = MaMachine { spec: "box1:8888" }
+    let .Some(r) = ma_reading("load 100.00 96 62 32 94 1 0 7000") else { assert false; return }
+    ma_put(mut up, r)
+    m.machines = [move up, MaMachine { spec: "box2", state: .Silent }]
+    let scene = ui.Scene.open<BtMsg>(512u64, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let nodes = Vec.new<ui.engine.A11yNode>()
+    let removed = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let row: Option<ui.Rect> = .None
+    let silent = false
+    for n in nodes {
+        let from = n.label_at.to_u64()
+        let to = from + n.label_len.to_u64()
+        if to > bytes.len() { continue }
+        let label = std.text.from_utf8_slice(bytes.view_of()[from..to]) ?? ""
+        if label == "box2" { row = scene.rect_of(ui.Id { bits: n.id }) }
+        if label == "Not answering" { silent = true }
+    }
+    assert silent
+    let .Some(at) = row else { assert false; return }
+    assert at.y > 500.0 && at.y < 700.0 && at.x < AG_SIDEBAR_WIDTH_PT
+    scene.input_with(mut m, .Down { x: at.x + 5.0, y: at.y + 4.0 }, bt_draw_window, bt_on_msg)
+    scene.input_with(mut m, .Up { x: at.x + 5.0, y: at.y + 4.0 }, bt_draw_window, bt_on_msg)
+    assert m.pending_msgs.len() == 1 && m.pending_msgs[0] == .MachineOpen(1)
+}

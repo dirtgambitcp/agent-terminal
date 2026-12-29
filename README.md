@@ -14,6 +14,8 @@ every Claude Code session on your Mac and the agents working inside each one.
 - **Know when you are needed.** When an agent asks a question or wants permission, you get a notification and
   a number on the Dock icon. If you are already in Agent Terminal, it says so in the window instead, and if
   you are looking at that session it stays quiet.
+- **Watch your other computers.** GPU load, temperature, power and memory of the machines you name, at the
+  foot of the list, with how fast a model server on them is writing. Click one to open `ssh` to it.
 - **Make it yours.** Your own colours, a background picture and a see-through window.
 
 ## What you need
@@ -52,12 +54,24 @@ send notifications. Say yes, or turn it on later in System Settings, under Notif
 Settings are kept in `~/.config/agent-terminal/config.toml`. The two for agents are `agents_sidebar` and
 `agent_alerts`.
 
+To see how busy other computers are, name them there as you would for `ssh`, with `:port` for one that runs a
+model server:
+
+```toml
+machines = ["gpu1:8000", "gpu2"]
+```
+
+You must be able to log in to them with a key, without a password. They need Linux, and `nvidia-smi` for the
+GPU figures. The speed comes from the server's `/metrics` page, in the form vLLM uses.
+
 A session that runs in another terminal app is listed and gives alerts too, but it cannot be opened from here.
 Background sessions can.
 
 ## How it works
 
 - The list comes from `claude agents --json`, asked for every three seconds.
+- Each computer in `machines` gets one `ssh` connection, over which a small shell loop sends a line of readings
+  every three seconds. Nothing is installed there, and the loop ends with the connection.
 - Claude Code reports its state to the terminal it runs in, with the
   [program status protocol](https://iterm2.com/finalterm.html) (OSC 7501). That is what makes alerts immediate.
 - The agents inside a session are read from the logs Claude Code keeps in `~/.claude/projects`. Their format is

@@ -46,6 +46,8 @@ priv struct BtConfig {
     priv agents_sidebar: bool = true,
     /// A notification and a mark on the Dock icon when an agent begins to wait for the user.
     priv agent_alerts: bool = true,
+    /// Computers whose load the sidebar shows: what `ssh` takes, with `:port` for a model server.
+    priv machines: Vec<str> = [],
     /// Path of a picture behind the text. Empty shows none.
     priv background_image: str = "",
     priv background_image_opacity: f32 = 0.35,
@@ -164,6 +166,25 @@ priv fn cfg_parse_bool_str(raw: str) -> Option<bool> {
     }
 }
 
+priv const MA_MAX_MACHINES: u64 = 16
+
+/// `name` or `name:port` as its two parts. A name goes to `ssh` as one word that is not an option.
+priv fn ma_split(spec: str) -> Option<(str, u64)> {
+    let parts = spec.split(":")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let name = parts[0].clone()
+    if name.is_empty() || name.len() > 128 || name.byte(0) == '-' { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' || b == '@'
+        if !plain { return .None }
+    }
+    if parts.len() == 1 { return .Some((name, 0)) }
+    let .Some(port) = dm_parse_u64(parts[1]) else { return .None }
+    if port == 0 || port > 65_535 { return .None }
+    .Some((name, port))
+}
+
 priv fn cfg_parse_f64_opt(raw: str) -> Option<f64> {
     try {
         .Some(std.num.parse_f64(raw)?)
@@ -247,6 +268,20 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "agent_alerts" => match val {
             .Bool(v) => cfg.agent_alerts = v,
             _ => warnings.push("invalid value for agent_alerts: expected true or false"),
+        },
+        "machines" => match val {
+            .Array(items) => {
+                let names: Vec<str> = []
+                for item in items {
+                    if item is .Str(s) && ma_split(s) is .Some(_) {
+                        if names.len() < MA_MAX_MACHINES && !names.contains(s) { names.push(s.clone()) }
+                    } else {
+                        warnings.push("invalid entry in machines: expected \"name\" or \"name:port\"")
+                    }
+                }
+                cfg.machines = names
+            },
+            _ => warnings.push("invalid value for machines: expected array of strings"),
         },
         "background_image" => match val {
             .Str(v) => cfg.background_image = v.trim().clone(),
@@ -842,13 +877,9 @@ priv fn cfg_push_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
     out.push_byte('\n')
 }
 
-priv fn cfg_push_font_features(mut out: std.bytes.Bytes, features: [str]) {
-    out.push_str("font_features = [")
-    let feat_limit: u64 = if features.len() > CFG_MAX_FONT_FEATURES {
-        CFG_MAX_FONT_FEATURES
-    } else {
-        features.len()
-    }
+priv fn cfg_push_strs(mut out: std.bytes.Bytes, key: str, features: [str], most: u64) {
+    out.push_str("${key} = [")
+    let feat_limit: u64 = if features.len() > most { most } else { features.len() }
     let fi: u64 = 0u64
     while fi < feat_limit {
         if fi > 0u64 {
@@ -912,6 +943,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cursor_color,
         agents_sidebar,
         agent_alerts,
+        machines,
         background_image,
         background_image_opacity,
         background_image_fit,
@@ -944,6 +976,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cursor_color: d_cursor_color,
         agents_sidebar: d_agents_sidebar,
         agent_alerts: d_agent_alerts,
+        machines: d_machines,
         background_image: d_background_image,
         background_image_opacity: d_background_image_opacity,
         background_image_fit: d_background_image_fit,
@@ -976,7 +1009,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cfg_push_kv_f32(mut out, "cell_width", cell_width)
     }
     if include_defaults || font_features != d_font_features {
-        cfg_push_font_features(mut out, font_features.view_of())
+        cfg_push_strs(mut out, "font_features", font_features.view_of(), CFG_MAX_FONT_FEATURES)
     }
     if include_defaults || !cfg_f32_eq(padding_x, d_padding_x) {
         cfg_push_kv_f32(mut out, "padding_x", padding_x)
@@ -1007,6 +1040,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || agent_alerts != d_agent_alerts {
         cfg_push_kv_bool(mut out, "agent_alerts", agent_alerts)
+    }
+    if include_defaults || machines != d_machines {
+        cfg_push_strs(mut out, "machines", machines.view_of(), MA_MAX_MACHINES)
     }
     if include_defaults || background_image != d_background_image {
         cfg_push_kv_str(mut out, "background_image", background_image)

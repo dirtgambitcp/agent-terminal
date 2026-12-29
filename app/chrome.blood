@@ -137,6 +137,8 @@ priv enum BtMsg {
     ToggleAgentAlerts,
     /// The agent this `ag_token` stands for.
     AgentOpen(u64),
+    /// Its place in the list of computers.
+    MachineOpen(u64),
     LookEdit(LookTarget),
     LookPreset(u32),
     LookColor(LookHsl),
@@ -226,6 +228,7 @@ priv struct BtWinModel {
     priv backdrop_error: str = "",
     priv look: LookPick = LookPick {},
     priv agents: AgPanel = AgPanel {},
+    priv machines: Vec<MaMachine> = [],
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
 }
@@ -2991,10 +2994,70 @@ priv fn draw_helper(m: BtWinModel, pal: ChPalette, index: u64, mut v: ui.View<Bt
     }
 }
 
+priv fn draw_machine(m: BtWinModel, pal: ChPalette, index: u64, bar_w: f32, mut v: ui.View<BtMsg>) {
+    let machine = m.machines[index]
+    let name = ma_name(machine.spec)
+    let detail = ma_detail(machine)
+    let gpu: Option<u64> = if machine.state == .Up && machine.last is .Some(r) { r.gpu } else { .None }
+    let load: str = if gpu is .Some(n) { "${n}%" } else { "" }
+    v.row_ix(index, ui.Box {
+        h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0),
+        style: v.style(ui.Style { corners: .Squircle, radius: 9.0, ..press_fills(pal, ch_bg(pal, 1.0), .Idle) }),
+    }) { mut v =>
+        v.on_click(.MachineOpen(index))
+        v.describe(ch_selection(false), if load.is_empty() { "${name}, ${detail}" } else { "${name}, GPU ${load}, ${detail}" })
+        v.col("words", ui.Box.col(5.0)) { mut v =>
+            v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("name", ch_truncate_utf8(name, 26), .Fill, .Hug, v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ch_ink(pal)), text_trim: .Cap,
+                }))
+                if !load.is_empty() {
+                    v.text_box("load", load, .Hug, .Hug, ch_text_style(mut v, ch_ink(pal), 11.0, ui.FACE_REGULAR))
+                }
+            }
+            v.row("bar", ui.Box {
+                h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(ch_line(pal, 0.60)), corners: .Capsule, clip_children: true }),
+            }) { mut v =>
+                v.decorative()
+                if gpu is .Some(n) && n > 0 {
+                    let part = if n > 100 { 100 } else { n }
+                    v.rect("fill", ui.Box {
+                        w: .Fixed { pt: bar_w * part.to_f32() / 100.0 }, h: .Fill,
+                        style: v.style(ui.Style { bg: .Some(agent_ink(pal, .Working)), corners: .Capsule }),
+                    })
+                    v.decorative()
+                }
+            }
+            v.text_box("detail", detail, .Fill, .Hug, ch_text_style(mut v, if machine.state == .Silent { ch_tone_ink(pal, .Warning) } else { ch_muted(pal) }, 10.5, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// How busy the user's other computers are, at the foot of the sidebar. Many of them scroll, so that
+/// the agents keep half of the height.
+priv fn draw_machines(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+    let (model, silent) = ma_model_words(m.machines)
+    ch_hairline_h(mut v, "machines_line", pal, 0.60)
+    v.row("machines_title", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
+        v.text_box("label", "Machines", .Fill, .Hug, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_SEMIBOLD))
+        if !model.is_empty() {
+            v.text_box("model", model, .Hug, .Hug, ch_text_style(mut v, if silent { ch_tone_ink(pal, .Warning) } else { ch_muted(pal) }, 11.0, ui.FACE_REGULAR))
+        }
+    }
+    let rows = m.machines.len().to_f32() * 46.0 + 8.0
+    let room = std.f32.max(54.0, m.win_h * 0.5 - 60.0)
+    v.scroll("machines", ui.Box {
+        h: .Fixed { pt: std.f32.min(rows, room) }, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 8.0 },
+    }) { mut v =>
+        for i in 0..m.machines.len() { draw_machine(m, pal, i, width - 35.0, mut v) }
+    }
+}
+
 /// The agents of this machine at the left of the window, those that wait for the user first.
 priv fn draw_agents(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
     let veil = if m.backdrop is .Some(_) || pal.translucent { ch_bg(pal, 0.35) } else { filled(pal, ch_bg(pal, 1.0), FILL_CARD) }
     v.row("agents", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: v.style(ui.Style { bg: .Some(veil), clip_children: true }) }) { mut v =>
+        v.col("lists", ui.Box.fill()) { mut v =>
         v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 12.0 } }) { mut v =>
             let panel = m.agents
             if panel.entries.len() == 0 {
@@ -3033,6 +3096,8 @@ priv fn draw_agents(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<Bt
                     }
                 }
             }
+        }
+        if m.machines.len() > 0 { draw_machines(m, pal, width, mut v) }
         }
         v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(ch_line(pal, 0.60)) }) })
     }
