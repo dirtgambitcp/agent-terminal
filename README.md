@@ -2,7 +2,7 @@
 
 A terminal for the Mac that keeps an eye on your [Claude Code](https://code.claude.com) agents.
 
-![The list of agents at the left, and one agent's work at the right](docs/screenshot.png)
+![The list of agents at the left with the load of other computers under it, and one agent's work at the right](docs/screenshot.png)
 
 It is a full terminal with tabs, splits, themes and a drop-down window, plus a list at the left that shows
 every Claude Code session on your Mac and the agents working inside each one.
